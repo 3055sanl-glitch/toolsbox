@@ -53,20 +53,21 @@ struct HubView: View {
 
     // MARK: 页头
 
+    /// 页头只留两层信息：一句问候 + 一行「今天的状态」。
+    /// 以前是 4 个彩色 Chip 横着排，窄窗口会挤成两行、颜色也各说各话；
+    /// 现在统一成一句可点的摘要，逾期单独用危险色点出来。
     private var header: some View {
         HStack(alignment: .top, spacing: Space.xl) {
             VStack(alignment: .leading, spacing: Space.m) {
                 Text(greeting).font(Type.display)
-                HStack(spacing: Space.m) {
+                HStack(spacing: Space.s) {
                     summaryPill
                     if !overdue.isEmpty {
                         Chip(text: "\(overdue.count) 项已逾期", tint: Palette.danger)
                     }
-                    if store.otherPeers.count > 0 {
-                        Chip(text: "\(store.otherPeers.count) 台设备在线", tint: Palette.online)
-                    }
-                    if feeds.newCount > 0 {
-                        Chip(text: "\(feeds.newCount) 条新内容", tint: Palette.warn)
+                    if !store.otherPeers.isEmpty || feeds.newCount > 0 {
+                        dot
+                        statusLine
                     }
                 }
             }
@@ -103,6 +104,39 @@ struct HubView: View {
         }
     }
 
+    /// 页头右侧的「设备 / 内容」计数：与待办摘要同一行、同一字号，不再各占一个彩色胶囊。
+    private var statusLine: some View {
+        HStack(spacing: Space.s) {
+            if !store.otherPeers.isEmpty {
+                Button { onGo(.collaborate) } label: {
+                    Text("\(store.otherPeers.count) 台设备在线")
+                        .font(Type.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("打开协作")
+                dot
+            }
+            if feeds.newCount > 0 {
+                Button { onGo(.feeds) } label: {
+                    Text("\(feeds.newCount) 条新内容")
+                        .font(Type.caption)
+                        .foregroundStyle(Palette.warn)
+                }
+                .buttonStyle(.plain)
+                .help("打开订阅")
+            } else {
+                Text("\(feeds.items.count) 条内容已缓存")
+                    .font(Type.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private var dot: some View {
+        Circle().fill(Color.primary.opacity(0.22)).frame(width: 2.5, height: 2.5)
+    }
+
     private var greeting: String {
         switch Calendar.current.component(.hour, from: Date()) {
         case 5..<11: return "早上好"
@@ -122,10 +156,11 @@ struct HubView: View {
             alignment: .leading,
             spacing: layout.gap
         ) {
-            todoCard
-            deviceCard
-            feedCard
-            systemCard
+            // 每张卡都撑满整行高度：同一行两张卡等高，边线、分隔线才对得齐。
+            todoCard.frame(maxWidth: .infinity, maxHeight: .infinity)
+            deviceCard.frame(maxWidth: .infinity, maxHeight: .infinity)
+            feedCard.frame(maxWidth: .infinity, maxHeight: .infinity)
+            systemCard.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -250,8 +285,8 @@ struct HubView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(feeds.items.prefix(3))) { item in
                         HubRow(action: { store.feedReader = item }) {
-                            Chip(text: item.platform.shortLabel, tint: Palette.warn)
-                                .frame(width: 34, alignment: .leading)
+                            // 品牌图标代替文字胶囊：三行里平台色块长度不一，最容易显乱的是它。
+                            item.platform.brandIcon(15)
                             Text(item.title).font(Type.callout).lineLimit(1)
                             Spacer(minLength: Space.xxs)
                             Text(item.author)
@@ -299,12 +334,12 @@ struct HubView: View {
                     .foregroundStyle(.tertiary)
             }
 
-            HStack(spacing: Space.m) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Space.m), count: 4),
+                      spacing: Space.m) {
                 quick("新建待办", .todo) { onGo(.todo) }
                 quick("写便签", .memo) { onGo(.memo) }
                 quick("传文件", .transfer) { onGo(.transfer) }
                 quick("一起看", .play) { onGo(.watch) }
-                Spacer(minLength: 0)
             }
         }
     }
@@ -418,7 +453,7 @@ struct QuickAction: View {
             }
             .padding(.horizontal, Space.l)
             .frame(height: 38)
-            .frame(width: 152)
+            .frame(maxWidth: .infinity)
             .background(
                 RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(Palette.raised(scheme))

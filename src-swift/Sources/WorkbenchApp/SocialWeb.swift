@@ -222,9 +222,16 @@ final class XhsWeb: NSObject {
           if (fm) out.fans = fm[1];
         }
         // 头像 DOM 兜底：资料页头像必然从小红书头像 CDN 出（src 含 sns-avatar）。
+        // 懒加载时 src 还是占位图，真实地址在 data-src / srcset 里，这里一并取。
         if (!out.avatar) {
-          var av = document.querySelector('.user-avatar img, .avatar-item img, .info-detail img, img[src*="sns-avatar"]');
-          if (av) out.avatar = av.currentSrc || av.getAttribute('src') || '';
+          var av = document.querySelector('.user-avatar img, .avatar-item img, .info-detail img, img[src*="sns-avatar"], img[data-src*="sns-avatar"]');
+          if (av) {
+            var cand = [av.currentSrc, av.getAttribute('src'), av.getAttribute('data-src'), av.getAttribute('srcset')];
+            for (var ci = 0; ci < cand.length; ci++) {
+              var v = String(cand[ci] || '').split(' ')[0];
+              if (v.indexOf('sns-avatar') >= 0) { out.avatar = v; break; }
+            }
+          }
         }
         if (out.avatar) out.avatar = out.avatar.replace(/^http:\/\//, 'https://');
       } catch (e) {}
@@ -289,6 +296,13 @@ final class XhsWeb: NSObject {
     private var host: NSWindow?
     private var usingLoginStore = false
     private let gate = WebGate()
+    /// 笔记详情专用 WebView / 闸门：和主页列表彻底分开，
+    /// 否则「后台刷作者主页」会把「点开一篇笔记」堵在同一把锁后面，等十几秒是常态。
+    private var detailView: WKWebView?
+    private let detailGuard = SchemeGuard()
+    private var detailHost: NSWindow?
+    private var detailPersistent: Bool?
+    private let detailGate = WebGate()
     private var cache: [String: (snap: XhsSnapshot, at: Date)] = [:]
 
     /// 分享短链 → 带 `xsec_token` 的主页地址。匿名访问全靠这个 token，丢了就是空白页。
@@ -343,112 +357,178 @@ final class XhsWeb: NSObject {
 
     struct NoteDetail {
         var images: [String]
+        /// 与 `images` 一一对应的动图 / 实况片段（空串 = 这张是静态图）。
+        var live: [String?]
         var videoURL: String?
         var title: String
         var desc: String
     }
 
-    /// 页面内解析：笔记详情接口（`/api/sns/web/v1/feed`）给出整组图与视频流地址；
-    /// 接口没回来时用 DOM 里的轮播图与 `<video>` 兜底。
+    /// 页面内解析：三路兜底，从快到慢 ——
+    /// 1. `__INITIAL_STATE__.note.noteDetailMap`：SSR 首屏就带全套图，不用等 XHR，最快；
+    /// 2. 拦到的 `/api/sns/web/v1/feed` 响应（带签名，字段最全）；
+    /// 3. DOM 轮播图 + `<video>`（接口被风控时最后的活路）。
     private static let extractNote = #"""
     (function(){
-      var out = { imgs: [], v: '', t: '', d: '' };
+      var out = { imgs: [], live: [], v: '', t: '', d: '' };
+      function best(u){ return String(u || '').replace(/^http:\/\//, 'https://'); }
+      function pickInfo(list){
+        var u = '';
+        for (var i = 0; i < (list || []).length; i++) {
+          var it = list[i] || {};
+          var scene = it.image_scene || it.imageScene;
+          if (scene === 'WB_DFT') { u = it.url || ''; break; }
+        }
+        if (!u && list && list.length) u = (list[list.length - 1] || {}).url || '';
+        return u;
+      }
+      function liveOf(item){
+        // 小红书动图：image_list[i].live_photo 为 true，动态流在 stream / video 里。
+        var lp = item.live_photo || item.livePhoto;
+        if (!lp) return '';
+        var src = item.stream || item.video || {};
+        var media = src.media || src;
+        var st = media.stream || media;
+        var all = (st.h264 || []).concat(st.avc || [], st.h265 || [], st.hevc || []);
+        for (var i = 0; i < all.length; i++) {
+          var m = all[i].master_url || (all[i].masterUrl) || ((all[i].backup_urls || [])[0]) || '';
+          if (m) return best(m);
+        }
+        return best(src.master_url || src.url || '');
+      }
+      function absorb(n){
+        if (!n) return;
+        if (!out.t) out.t = n.title || '';
+        if (!out.d) out.d = n.desc || n.description || '';
+        var il = n.image_list || n.imageList || [];
+        if (!out.imgs.length && il.length) {
+          for (var i = 0; i < il.length; i++) {
+            var it = il[i] || {};
+            var u = it.url_default || it.urlDefault || pickInfo(it.info_list || it.infoList);
+            if (u) { out.imgs.push(best(u)); out.live.push(liveOf(it)); }
+          }
+        }
+        if (!out.v) {
+          var v = n.video || {};
+          var media = v.media || {};
+          var st = media.stream || {};
+          var all = (st.h264 || []).concat(st.avc || [], st.h265 || [], st.hevc || []);
+          for (var s = 0; s < all.length; s++) {
+            var mu = all[s].master_url || all[s].masterUrl || ((all[s].backup_urls || [])[0]) || '';
+            if (mu) { out.v = best(mu); break; }
+          }
+        }
+      }
+      // ① SSR
+      try {
+        var nt = (window.__INITIAL_STATE__ || {}).note || {};
+        var map = nt.noteDetailMap || nt.note_detail_map || {};
+        var keys = Object.keys(map);
+        for (var k = 0; k < keys.length && !out.imgs.length; k++) {
+          absorb((map[keys[k]] || {}).note || (map[keys[k]] || {}).note_card);
+        }
+      } catch (e) {}
+      // ② 拦截到的详情接口
       try {
         var raw = window.__wbXhs && window.__wbXhs.feed;
-        if (raw) {
-          var j = JSON.parse(raw);
-          var items = (j.data && j.data.items) || [];
-          if (items.length) {
-            var n = items[0].note_card || {};
-            out.t = n.title || '';
-            out.d = n.desc || '';
-            var il = n.image_list || [];
-            for (var i = 0; i < il.length; i++) {
-              var u = il[i].url_default || '';
-              if (!u) {
-                var lis = il[i].info_list || [];
-                for (var k = 0; k < lis.length; k++) {
-                  if (lis[k].image_scene === 'WB_DFT') { u = lis[k].url; break; }
-                }
-                if (!u && lis.length) u = lis[lis.length - 1].url;
-              }
-              if (u) out.imgs.push(u.replace(/^http:\/\//, 'https://'));
-            }
-            try {
-              var st = (((n.video || {}).media || {}).stream || {});
-              var all = (st.h264 || []).concat(st.avc || [], st.h265 || [], st.hevc || []);
-              for (var s = 0; s < all.length; s++) {
-                var mu = all[s].master_url || ((all[s].backup_urls || [])[0]) || '';
-                if (mu) { out.v = mu; break; }
-              }
-            } catch (e) {}
+        if (raw && !out.imgs.length) {
+          var items = ((JSON.parse(raw).data || {}).items) || [];
+          for (var j = 0; j < items.length; j++) {
+            absorb(items[j].note_card || items[j].noteCard);
+            if (out.imgs.length) break;
           }
         }
       } catch (e) {}
+      // ③ DOM
       if (!out.imgs.length) {
         try {
-          var list = document.querySelectorAll('.note-slider img, .media-container img, .note-detail img');
+          var list = document.querySelectorAll('.note-slider img, .media-container img, .note-detail img, .swiper-slide img');
           for (var q = 0; q < list.length; q++) {
             var src = list[q].currentSrc || list[q].getAttribute('src') || '';
             if (src.indexOf('http') === 0 && src.indexOf('avatar') < 0 && src.indexOf('logo') < 0) {
-              out.imgs.push(src.replace(/^http:\/\//, 'https://'));
+              out.imgs.push(best(src));
             }
           }
         } catch (e) {}
       }
       if (!out.v) {
         try {
-          var vd = document.querySelector('video source, video');
-          var vs = vd ? (vd.getAttribute('src') || '') : '';
+          var vd = document.querySelector('video');
+          var vs = vd ? (vd.getAttribute('src') || (vd.querySelector('source') || {}).src || '') : '';
           if (vs.indexOf('http') === 0) out.v = vs;
         } catch (e) {}
       }
+      // 没有动图的位置补空串，保证与 imgs 一一对齐
+      while (out.live.length < out.imgs.length) out.live.push('');
       return JSON.stringify(out);
     })()
     """#
 
     private struct RawNoteDetail: Decodable {
         let imgs: [String]
+        let live: [String]?
         let v: String
         let t: String
         let d: String
     }
 
-    /// 读一篇笔记的完整内容（整组图片 / 视频直链 / 标题正文）。
-    /// 已登录时页面用平台专属存储，匿名时多数会被验证码拦下 —— 返回 nil 交给上层兜底。
-    /// 结果按链接缓存 10 分钟，翻回同一条笔记不重复开页面。
+    /// 读一篇笔记的完整内容（整组图片 / 动图 / 视频直链 / 标题正文）。
+    ///
+    /// 以前是「一个 WebView 串行 + 每 1 秒轮询 + 20 秒上限」：详情页要跟主页刷新抢同一把锁，
+    /// 用户点开一篇笔记经常要等十几秒，超时就退回网页 —— 看起来就像「没走本地阅读器」。
+    /// 现在：详情用**独立 WebView**（不再和主页刷新互斥）、优先读 SSR、350ms 轮询、12 秒封顶，
+    /// 失败也记 45 秒，避免同一条反复卡。
     func noteDetail(url raw: String) async -> NoteDetail? {
         if let hit = noteCache[raw], Date().timeIntervalSince(hit.at) < 600 {
             return hit.detail
         }
+        if let miss = noteMiss[raw], Date().timeIntervalSince(miss) < 45 {
+            return nil
+        }
         guard let url = URL(string: raw) else { return nil }
 
-        await gate.lock()
-        defer { Task { await gate.unlock() } }
+        await detailGate.lock()
+        defer { Task { await detailGate.unlock() } }
 
-        let view = ensureWebView()
+        let view = ensureDetailView()
         view.evaluateJavaScript("window.__wbXhs = { posted: '', info: '', feed: '' };") { _, _ in }
         view.load(URLRequest(url: url))
 
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(12)
         while Date() < deadline {
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            // 撞验证码 / 登录墙：再等也不会出内容，直接认输，让人看兜底。
+            if let now = view.url?.absoluteString,
+               now.contains("captcha") || now.contains("website-login") {
+                break
+            }
             guard let json = await view.evaluateJavaScriptAsync(Self.extractNote),
                   let data = json.data(using: .utf8),
                   let d = try? JSONDecoder().decode(RawNoteDetail.self, from: data) else { continue }
             if !d.imgs.isEmpty || !d.v.isEmpty {
-                let detail = NoteDetail(images: d.imgs.filter { $0.hasPrefix("http") },
-                                        videoURL: d.v.isEmpty ? nil : d.v,
+                let imgs = d.imgs.compactMap { FeedURL.normalized($0) }
+                let rawLive = d.live ?? []
+                let live: [String?] = imgs.indices.map { i in
+                    guard i < rawLive.count, !rawLive[i].isEmpty else { return nil }
+                    return FeedURL.normalized(rawLive[i])
+                }
+                let detail = NoteDetail(images: imgs,
+                                        live: live,
+                                        videoURL: FeedURL.normalized(d.v.isEmpty ? nil : d.v),
                                         title: d.t,
                                         desc: d.d)
                 noteCache[raw] = (detail, Date())
+                noteMiss[raw] = nil
                 return detail
             }
         }
+        noteMiss[raw] = Date()
         return nil
     }
 
     private var noteCache: [String: (detail: NoteDetail, at: Date)] = [:]
+    /// 失败短缓存：同一条笔记 45 秒内不重复开页面。
+    private var noteMiss: [String: Date] = [:]
 
     private func load(_ profileURL: String) async throws -> XhsSnapshot {
         guard let url = URL(string: profileURL) else { throw Failure.badLink }
@@ -501,17 +581,41 @@ final class XhsWeb: NSObject {
             host = nil
         }
         usingLoginStore = logged
+        let pair = Self.makeWebView(persistent: logged, guardObject: schemeGuard)
+        webView = pair.view
+        host = pair.window
+        return pair.view
+    }
 
+    /// 笔记详情专用：独立存储态、独立闸门，不占主页列表那把锁。
+    private func ensureDetailView() -> WKWebView {
+        let logged = LoginStore.shared.isLoggedIn(.xiaohongshu)
+        if let wv = detailView, detailPersistent == logged { return wv }
+        if detailView != nil {
+            detailView = nil
+            detailHost?.orderOut(nil)
+            detailHost = nil
+        }
+        detailPersistent = logged
+        let pair = Self.makeWebView(persistent: logged, guardObject: detailGuard)
+        detailView = pair.view
+        detailHost = pair.window
+        return pair.view
+    }
+
+    /// 离屏 WebView + 宿主窗口（两处共用同一套配置，UA / 存储态必须一致）。
+    private static func makeWebView(persistent: Bool,
+                                    guardObject: SchemeGuard) -> (view: WKWebView, window: NSWindow) {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = logged ? LoginStore.shared.dataStore(for: .xiaohongshu) : .nonPersistent()
+        cfg.websiteDataStore = persistent ? LoginStore.shared.dataStore(for: .xiaohongshu) : .nonPersistent()
         cfg.applicationNameForUserAgent =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
             + "(KHTML, like Gecko) Version/17.4 Safari/605.1.15"
         cfg.userContentController.addUserScript(
-            WKUserScript(source: Self.hook, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+            WKUserScript(source: hook, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         )
         let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1200, height: 1400), configuration: cfg)
-        wv.navigationDelegate = schemeGuard
+        wv.navigationDelegate = guardObject
         wv.setValue(false, forKey: "drawsBackground")
 
         let win = NSWindow(contentRect: NSRect(x: -8000, y: -8000, width: 1200, height: 1400),
@@ -524,10 +628,7 @@ final class XhsWeb: NSObject {
         win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .transient]
         win.animationBehavior = .none
         win.orderFrontRegardless()
-
-        webView = wv
-        host = win
-        return wv
+        return (wv, win)
     }
 
     private struct Raw: Decodable {

@@ -103,6 +103,57 @@ enum FeedPlanSelfTest {
         if case .images? = legacyModel.plan { legacyOK = true }
         check("老缓存图集仍能进看图模式", legacyOK)
 
+        // ── 数据层：地址规整 / 时长修复 / 增量合并 / 下载文件名
+        check("明文 http 升到 https",
+              FeedURL.normalized("http://i1.hdslb.com/bfs/face/a.jpg") == "https://i1.hdslb.com/bfs/face/a.jpg")
+        check("协议相对地址补 https",
+              FeedURL.normalized("//i0.hdslb.com/x.jpg") == "https://i0.hdslb.com/x.jpg")
+        check("小红书头像带 `|` 也能解析",
+              FeedURL.url("https://sns-avatar-qc.xhscdn.com/avatar/a.jpg?imageView2/2/w/360|imageMogr2/strip") != nil)
+        check("空地址返回 nil", FeedURL.url("   ") == nil)
+
+        check("毫秒误存的时长被修回 30 秒",
+              FeedDuration.repaired("500:00", platform: .douyin) == "00:30",
+              FeedDuration.repaired("500:00", platform: .douyin) ?? "nil")
+        check("正常时长不动", FeedDuration.repaired("12:34", platform: .douyin) == "12:34")
+        check("B 站真长视频不被误修", FeedDuration.repaired("100:00", platform: .bilibili) == "100:00")
+
+        // 时长统一格式化：接口原样串（B 站 `length` 实测出现过 `63:7`）
+        check("63:7 补零并进位成 1:03:07",
+              FeedDuration.display("63:7", platform: .bilibili) == "1:03:07",
+              FeedDuration.display("63:7", platform: .bilibili) ?? "nil")
+        check("1:3:7 补零成 1:03:07",
+              FeedDuration.display("1:3:7", platform: .bilibili) == "1:03:07")
+        check("纯秒数 125 → 02:05", FeedDuration.display("125", platform: .bilibili) == "02:05")
+        check("15:57 原样保留", FeedDuration.display("15:57", platform: .bilibili) == "15:57")
+        check("空时长返回 nil", FeedDuration.display("  ", platform: .bilibili) == nil)
+        check("抖音毫秒误存同时被收敛",
+              FeedDuration.display("500:00", platform: .douyin) == "00:30")
+
+        // 增量合并：远端删掉的条目保留，同 id 用新数据
+        func makeItem(_ id: String, title: String, source: String = "A") -> FeedItem {
+            FeedItem(id: id, sourceId: source, platform: .douyin, author: "作者",
+                     title: title, link: "https://www.douyin.com/video/\(id)",
+                     cover: nil, summary: "", publishedAt: "", media: .video)
+        }
+        let existing = [makeItem("1", title: "旧一"), makeItem("2", title: "旧二"), makeItem("3", title: "已删")]
+        let fetched = [makeItem("1", title: "新一"), makeItem("4", title: "新增")]
+        let merged = FeedsStore.merged(existing: existing, fetched: fetched, sourceId: "A")
+        check("合并后条数 = 4（旧的保留 + 新的追加）", merged.count == 4, "n=\(merged.count)")
+        check("同 id 用新标题", merged.first { $0.id == "1" }?.title == "新一")
+        check("远端已删的条目仍在", merged.contains { $0.id == "3" })
+        check("新作品被追加", merged.contains { $0.id == "4" })
+        let scoped = FeedsStore.merged(existing: [makeItem("9", title: "别家", source: "B")],
+                                       fetched: fetched, sourceId: "A")
+        check("只合并目标来源（别家不混进来）", scoped.count == 2 && !scoped.contains { $0.sourceId == "B" },
+              "n=\(scoped.count)")
+
+        check("下载文件夹名去掉非法字符",
+              FeedDownloader.folderName(title: "a/b:c?d*", platform: .douyin) == "抖音-abcd",
+              FeedDownloader.folderName(title: "a/b:c?d*", platform: .douyin))
+        check("空标题有兜底",
+              FeedDownloader.folderName(title: "   ", platform: .bilibili) == "B站-未命名作品")
+
         // 实况片段下载链路（可选，需要真实直链）
         if let raw = ProcessInfo.processInfo.environment["WB_LIVE_URL"], let url = URL(string: raw) {
             let local = await LiveClipCache.shared.local(for: url)

@@ -190,6 +190,85 @@ struct FeedItem: Codable, Identifiable, Hashable {
     }
 }
 
+// MARK: - 图片地址规整
+
+/// 订阅里的图片 / 头像地址统一走这里。
+///
+/// 两个坑都是真实踩过的：
+/// 1. **明文 http**：B 站 `card.face` 与旧数据里是 `http://i1.hdslb.com/…`，ATS 直接拦掉，
+///    表现就是「B 站头像永远不显示」。
+/// 2. **非法字符**：小红书头像带 `|`（`…?imageView2/2/w/360/format/jpg|imageMogr2/strip`），
+///    macOS 14 的 `URL(string:)` 对未转义的 `|` 返回 nil —— 头像地址有值却加载不出来。
+enum FeedURL {
+    static func normalized(_ raw: String?) -> String? {
+        guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        if s.hasPrefix("//") { s = "https:" + s }
+        if s.hasPrefix("http://") { s = "https://" + s.dropFirst("http://".count) }
+        if URL(string: s) == nil,
+           let escaped = s.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) {
+            s = escaped
+        }
+        return URL(string: s) == nil ? nil : s
+    }
+
+    static func url(_ raw: String?) -> URL? {
+        normalized(raw).flatMap { URL(string: $0) }
+    }
+}
+
+/// 时长文本修复。
+///
+/// 0.6.22 及以前抖音的 `video.duration` 是**毫秒**，却被当秒格式化：
+/// 30 秒的片子存成了 `500:00`。抓取端已改为先折秒，这里兜住老缓存：
+/// 分钟数 ≥ 100 一定是毫秒误存（真正的 100 分钟视频也是 `100:00`，无法区分，
+/// 但那种长视频在抖音作品里极少，宁可修正常的短片）。
+enum FeedDuration {
+    /// 只修抖音：B 站/酷安的时长本来就可能是「100:00」这种真长视频，
+    /// 抖音作品最长 30 分钟，出现三位数分钟必然是毫秒误存。
+    static func repaired(_ text: String?, platform: FeedPlatform) -> String? {
+        guard platform == .douyin else { return text }
+        guard let text, !text.isEmpty else { return nil }
+        let parts = text.split(separator: ":")
+        guard parts.count == 2, let m = Int(parts[0]), let s = Int(parts[1]) else { return text }
+        guard m >= 100 else { return text }
+        let ms = m * 60 + s          // 当时按「秒→分:秒」格式化，倒推回去正是原始毫秒
+        let sec = ms / 1000
+        guard sec > 0, sec < 36_000 else { return nil }
+        return String(format: "%02d:%02d", sec / 60, sec % 60)
+    }
+
+    /// 统一把各家五花八门的时长写法收敛成 `mm:ss` / `h:mm:ss`。
+    ///
+    /// B 站接口的 `length` 是**原样字符串**，实测真出现过 `63:7`（秒不补零、
+    /// 分钟还超过 60）——直接显示就是「63:7」这种既不是分秒也不是时长的东西。
+    /// 还有纯秒数（`"125"`）、`"1:3:7"`（时:分:秒都不补零）两种变体。
+    /// 这里一律换成分解后的秒再格式化：分钟进位、秒补零，卡片角标宽度也可控。
+    static func display(_ text: String?, platform: FeedPlatform) -> String? {
+        guard let raw = text?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
+        // 抖音老缓存的毫秒误存先修掉，再走统一格式化（`repaired` 对别家是恒等）。
+        let fixed = repaired(raw, platform: platform) ?? raw
+        let parts = fixed.split(separator: ":", omittingEmptySubsequences: false)
+        guard (1...3).contains(parts.count) else { return fixed }
+        var numbers: [Int] = []
+        for p in parts {
+            guard let n = Int(p), n >= 0 else { return fixed }   // 认不出来就原样显示，别吞掉
+            numbers.append(n)
+        }
+        var total = 0
+        switch numbers.count {
+        case 1: total = numbers[0]
+        case 2: total = numbers[0] * 60 + numbers[1]
+        default: total = numbers[0] * 3600 + numbers[1] * 60 + numbers[2]
+        }
+        // 0 秒或超过 100 小时都当无效（卡片角标不显示，比显示一串假数字好）。
+        guard total > 0, total < 100 * 3600 else { return nil }
+        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
+        return String(format: "%02d:%02d", m, s)
+    }
+}
+
+
 // MARK: - 外部导入源规范（v1）
 
 /// 外部订阅源：一个 JSON 文件（或粘贴文本）描述的一组内容。
@@ -322,7 +401,11 @@ final class FeedsStore: ObservableObject {
     static let shared = FeedsStore()
 
     @Published private(set) var authors: [FeedAuthor] = []
-    @Published private(set) var items: [FeedItem] = []
+    /// 作品全集。写入即重建索引（按 id + 按来源计数），
+    /// 列表里几百行反复 `filter` 会变成 O(n·m)，这里换成 O(1) 查表。
+    @Published private(set) var items: [FeedItem] = [] {
+        didSet { reindex() }
+    }
     @Published private(set) var states: [String: FeedState] = [:]
     @Published var selectedAuthorId: String?      // nil = 全部
     /// 平台筛选（右栏频道胶囊）。与作者筛选并存：先按平台，再按作者。
@@ -352,6 +435,28 @@ final class FeedsStore: ObservableObject {
     /// 导入源原文（与上面同结构，运行时副本）。
     private var externalSpecs: [String: String] = [:]
 
+    /// 索引：id → 条目、来源 id → 条数。`items` 每次变化后重建。
+    private var indexById: [String: FeedItem] = [:]
+    private var countBySource: [String: Int] = [:]
+    private var platformCounts: [FeedPlatform: Int] = [:]
+
+    private func reindex() {
+        var byId = [String: FeedItem](minimumCapacity: items.count)
+        var bySource = [String: Int](minimumCapacity: authors.count)
+        var byPlatform = [FeedPlatform: Int](minimumCapacity: 5)
+        for it in items {
+            byId[it.id] = it
+            bySource[it.sourceId, default: 0] += 1
+            byPlatform[it.platform, default: 0] += 1
+        }
+        indexById = byId
+        countBySource = bySource
+        platformCounts = byPlatform
+    }
+
+    /// O(1) 取一条作品（下载 / 深链按 id 找条目时用）。
+    func item(_ id: String) -> FeedItem? { indexById[id] }
+
     private init() {
         if let data = defaults.data(forKey: Self.externalSpecsKey),
            let saved = try? JSONDecoder().decode([String: String].self, from: data) {
@@ -359,7 +464,12 @@ final class FeedsStore: ObservableObject {
         }
         if let data = defaults.data(forKey: Self.authorsKey),
            let saved = try? JSONDecoder().decode([FeedAuthor].self, from: data) {
-            authors = saved
+            // 老数据里头像可能是明文 http / 带 `|` 的地址，读进来先规整一遍。
+            authors = saved.map { a in
+                var copy = a
+                copy.avatar = FeedURL.normalized(a.avatar)
+                return copy
+            }
         }
         loadCache()
         rebuildExternalItemsIfNeeded()
@@ -373,13 +483,13 @@ final class FeedsStore: ObservableObject {
 
     private func loadCache() {
         if let hit = FeedCache.shared.loadItems() {
-            items = hit.items
+            items = FeedCache.normalized(hit.items)
             lastRefresh = hit.savedAt
         } else if FeedCache.shared.lastLoadCorrupted {
             cacheError = "本地缓存文件损坏，已忽略；刷新一次会重建"
         } else if let legacy = DiskCache.shared.load(Self.legacyCacheKey, as: [FeedItem].self) {
             // v0.6.2 及以前把作品放在通用 DiskCache 里，搬到订阅自己的目录后删掉旧文件。
-            items = legacy.value
+            items = FeedCache.normalized(legacy.value)
             lastRefresh = legacy.savedAt
             FeedCache.shared.saveItems(legacy.value, at: legacy.savedAt)
             DiskCache.shared.remove(Self.legacyCacheKey)
@@ -438,7 +548,7 @@ final class FeedsStore: ObservableObject {
     // MARK: 平台维度
 
     func count(for platform: FeedPlatform) -> Int {
-        items.filter { $0.platform == platform }.count
+        platformCounts[platform] ?? 0
     }
 
     func authorCount(for platform: FeedPlatform) -> Int {
@@ -457,6 +567,11 @@ final class FeedsStore: ObservableObject {
     /// 启动时清一次，避免左栏显示 N 位作者、右栏却翻出已取消关注的内容。
     private func pruneOrphanItems() {
         guard !items.isEmpty else { return }
+        // 作者列表为空时一律不动手：这只会是「作者没读出来」（UserDefaults 域不同、
+        // 解码失败、首次冷启动），而不是「用户把作者都取关了」——真取关走 `unfollow`，
+        // 那条路自己会删条目。曾经因为裸跑二进制（域不同）在这里把整份缓存清空过，
+        // 代价太大：宁可留下几条孤儿，也不能把用户的本地作品误删。
+        guard !authors.isEmpty else { return }
         let alive = Set(authors.map(\.id))
         guard items.contains(where: { !alive.contains($0.sourceId) }) else { return }
         items.removeAll { !alive.contains($0.sourceId) }
@@ -520,7 +635,7 @@ final class FeedsStore: ObservableObject {
 
     func author(_ id: String) -> FeedAuthor? { authors.first { $0.id == id } }
 
-    func count(for id: String) -> Int { items.filter { $0.sourceId == id }.count }
+    func count(for id: String) -> Int { countBySource[id] ?? 0 }
 
     func state(for id: String) -> FeedState? { states[id] }
 
@@ -536,7 +651,7 @@ final class FeedsStore: ObservableObject {
                                 platform: platform,
                                 name: name,
                                 uid: uid,
-                                avatar: avatar,
+                                avatar: FeedURL.normalized(avatar),
                                 fans: fans,
                                 bio: bio,
                                 enabled: true,
@@ -727,7 +842,7 @@ final class FeedsStore: ObservableObject {
     }
 
     /// 「1千+」「2.3万」这类中文计数尽量折成整数，折不出就返回 nil（不显示粉丝数）。
-    private static func numericFans(_ text: String?) -> Int? {
+    nonisolated static func numericFans(_ text: String?) -> Int? {
         guard let text, !text.isEmpty else { return nil }
         let t = text.replacingOccurrences(of: "粉丝", with: "")
         if let plain = Int(t) { return plain }
@@ -979,14 +1094,17 @@ final class FeedsStore: ObservableObject {
             guard let author = author(id), author.enabled else { continue }
             let cached = items.filter { $0.sourceId == id }
             do {
-                let fetched = try await WorksProvider.fetch(author: author)
-                // 同一作者重复抓取时整段替换，避免旧条目越堆越多。
-                items.removeAll { $0.sourceId == id }
-                items.append(contentsOf: fetched)
+                let result = try await WorksProvider.fetch(author: author)
+                // 增量合并（不再整段覆盖）：
+                //   新数据追加、同 id 用新字段覆盖、旧数据保留、
+                //   远端已删（或这页没翻到）的作品不清除 —— 收藏过的内容不该因为对方删帖就消失。
+                merge(result.items, for: id)
+                apply(result.profile, to: id)
+                let total = count(for: id)
                 states[id] = FeedState(ok: true,
-                                       message: fetched.isEmpty ? "暂无公开作品" : "",
+                                       message: result.items.isEmpty ? "暂无公开作品" : "",
                                        updatedAt: ISO8601DateFormatter().string(from: Date()),
-                                       count: fetched.count)
+                                       count: total)
             } catch {
                 // 抓取失败不清缓存：旧条目继续可读，状态里说明「显示的是缓存」。
                 let reason = FeedsStore.humanize(error)
@@ -1003,6 +1121,48 @@ final class FeedsStore: ObservableObject {
         cacheError = ""
         recomputeNewCount()
         refreshCacheStats()
+    }
+
+    /// 增量合并：按 id 去重，新条目覆盖同 id 的旧字段，**不删除**已有条目。
+    /// 用字典一次成型（O(n+m)），避免对数组反复 `contains` 退化成 O(n·m)。
+    private func merge(_ raw: [FeedItem], for sourceId: String) {
+        guard !raw.isEmpty else { return }
+        let fetched = FeedCache.normalized(raw)
+        let others = items.filter { $0.sourceId != sourceId }
+        items = others + Self.merged(existing: items, fetched: fetched, sourceId: sourceId)
+    }
+
+    /// 纯函数版本（自测直接调）：同 id 用新数据、其余保留。
+    nonisolated static func merged(existing: [FeedItem],
+                                   fetched: [FeedItem],
+                                   sourceId: String) -> [FeedItem] {
+        var byId = [String: FeedItem](minimumCapacity: existing.count + fetched.count)
+        for old in existing where old.sourceId == sourceId { byId[old.id] = old }
+        for new in fetched { byId[new.id] = new }
+        return Array(byId.values)
+    }
+
+    /// 作者资料回写：昵称 / 头像 / 粉丝变了就更新并持久化。
+    /// 头像缺失多半是「关注那一刻接口没给」—— 以前之后再也不补，现在每次刷新都补。
+    private func apply(_ profile: FeedProfileUpdate?, to id: String) {
+        guard let profile, let idx = authors.firstIndex(where: { $0.id == id }) else { return }
+        var a = authors[idx]
+        var changed = false
+        if let name = profile.name, !name.isEmpty, name != a.name { a.name = name; changed = true }
+        if let avatar = FeedURL.normalized(profile.avatar), avatar != a.avatar { a.avatar = avatar; changed = true }
+        if let fans = profile.fans, fans > 0, fans != a.fans { a.fans = fans; changed = true }
+        if let bio = profile.bio, !bio.isEmpty, bio != a.bio { a.bio = bio; changed = true }
+        guard changed else { return }
+        authors[idx] = a
+        persist()
+        // 条目里的 author 名字是快照，跟着改一下，卡片上不会一个旧名一个新名。
+        // 一次成型再整体赋值：逐条改会触发 didSet 重建索引，几百条时很亏。
+        guard items.contains(where: { $0.sourceId == id && $0.author != a.name }) else { return }
+        var updated = items
+        for i in updated.indices where updated[i].sourceId == id && updated[i].author != a.name {
+            updated[i].author = a.name
+        }
+        items = updated
     }
 
     private func persist() {
@@ -1022,27 +1182,52 @@ final class FeedsStore: ObservableObject {
 
 // MARK: - 作品抓取分发
 
+/// 一次抓取的结果：作品清单 + 顺带拿到的作者资料。
+///
+/// 作者资料以前只在「关注」那一刻写入，之后永远不更新 —— 这也是头像缺失的一大来源：
+/// 关注时接口没给头像，后面抓一百次作品也不会补。现在刷新时一起回写。
+struct FeedProfileUpdate {
+    var name: String?
+    var avatar: String?
+    var fans: Int?
+    var bio: String?
+}
+
+struct FeedFetch {
+    var items: [FeedItem]
+    var profile: FeedProfileUpdate?
+}
+
 enum WorksProvider {
-    static func fetch(author: FeedAuthor) async throws -> [FeedItem] {
+    static func fetch(author: FeedAuthor) async throws -> FeedFetch {
         switch author.platform {
         case .bilibili:
-            return try await BilibiliAPI.works(author: author)
+            let items = try await BilibiliAPI.works(author: author)
+            var profile: FeedProfileUpdate?
+            if let card = await BilibiliAPI.card(uid: author.uid) {
+                profile = FeedProfileUpdate(name: card.name,
+                                            avatar: FeedURL.normalized(card.avatar),
+                                            fans: card.fans,
+                                            bio: nil)
+            }
+            return FeedFetch(items: items, profile: profile)
         case .douyin:
             return try await douyinItems(author: author)
         case .xiaohongshu:
             return try await xhsItems(author: author)
         case .coolapk:
-            return try await coolapkItems(author: author)
+            return FeedFetch(items: try await coolapkItems(author: author), profile: nil)
         case .external:
             // 外部源不联网抓取：条目随导入文件，直接返回缓存里的内容。
-            return await FeedsStore.shared.items.filter { $0.sourceId == author.id }
+            let cached = await FeedsStore.shared.items.filter { $0.sourceId == author.id }
+            return FeedFetch(items: cached, profile: nil)
         }
     }
 
     /// 抖音：借离屏 WebView 里页面自己的签名，拿到作者主页的作品列表。
-    static func douyinItems(author: FeedAuthor) async throws -> [FeedItem] {
+    static func douyinItems(author: FeedAuthor) async throws -> FeedFetch {
         let snap = try await DouyinWeb.shared.snapshot(secUID: author.uid)
-        return snap.posts.map { post in
+        let items = snap.posts.map { post in
             let play = post.playURL ?? ""
             let imgs = post.images
             // 类型判定分两级：接口给了 images 就是图集；images 被削但 aweme_type 是
@@ -1078,6 +1263,11 @@ enum WorksProvider {
                             duration: Self.mmss(post.duration),
                             views: BilibiliAPI.countText(post.play))
         }
+        return FeedFetch(items: items,
+                         profile: FeedProfileUpdate(name: snap.name.isEmpty ? nil : snap.name,
+                                                    avatar: FeedURL.normalized(snap.avatar),
+                                                    fans: snap.fans,
+                                                    bio: snap.bio))
     }
 
     /// 秒 → `07:18`；0 或异常值返回 nil（卡片右下角就不显示）。
@@ -1086,28 +1276,33 @@ enum WorksProvider {
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
 
-    /// 小红书：作者资料与笔记列表都能拿到；笔记正文匿名态会被验证码拦，阅读器里引导去原站。
-    static func xhsItems(author: FeedAuthor) async throws -> [FeedItem] {
+    /// 小红书：作者资料与笔记列表都能拿到；笔记正文点开时由阅读器现取详情。
+    static func xhsItems(author: FeedAuthor) async throws -> FeedFetch {
         let profile = author.platform.profileURL(uid: author.uid)
         let snap = try await XhsWeb.shared.snapshot(profileURL: profile)
-        return snap.notes.enumerated().map { idx, note in
+        let items = snap.notes.enumerated().map { idx, note in
             let key = note.id.isEmpty ? "xhs-\(idx)-\(note.cover.suffix(18))" : note.id
+            let cover = FeedURL.normalized(note.cover)
             return FeedItem(id: "\(author.id)::\(key)",
                             sourceId: author.id,
                             platform: .xiaohongshu,
                             author: author.name,
                             title: note.title.isEmpty ? "小红书笔记" : note.title,
                             link: note.openURL ?? profile,
-                            cover: note.cover,
+                            cover: cover,
                             summary: note.title,
                             publishedAt: "",
                             media: note.isVideo ? .video : .images,
                             mediaURL: nil,
-                            // 图片笔记：列表接口只给了封面，就在应用内当单图看（可放大）；
-                            // 视频笔记匿名拿不到直链，阅读器会切到「去原站」。
-                            gallery: note.isVideo ? [] : [note.cover],
+                            // 图片笔记：列表只给封面，先当单图看；点开后阅读器会取整组图。
+                            gallery: note.isVideo ? [] : [cover].compactMap { $0 },
                             likes: note.likes.isEmpty ? nil : note.likes)
         }
+        return FeedFetch(items: items,
+                         profile: FeedProfileUpdate(name: snap.name.isEmpty ? nil : snap.name,
+                                                    avatar: FeedURL.normalized(snap.avatar),
+                                                    fans: FeedsStore.numericFans(snap.fans),
+                                                    bio: snap.bio))
     }
 
     /// 酷安：编辑精选（服务端渲染页，纯 HTTP 抓取）。

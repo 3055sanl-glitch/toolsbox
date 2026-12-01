@@ -162,7 +162,7 @@ enum BilibiliAPI {
                             mediaURL: nil,
                             gallery: [],
                             likes: nil,
-                            duration: (raw["duration"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                            duration: FeedDuration.display(raw["duration"] as? String, platform: .bilibili),
                             views: Self.countText(raw["play"] as? Int)
                         )
                         collected[bvid] = item
@@ -221,7 +221,7 @@ enum BilibiliAPI {
                             mediaURL: nil,
                             gallery: [],
                             likes: nil,
-                            duration: (raw["length"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                            duration: FeedDuration.display(raw["length"] as? String, platform: .bilibili),
                             views: Self.countText(raw["play"] as? Int))
         }
     }

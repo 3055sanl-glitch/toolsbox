@@ -722,6 +722,32 @@ private struct FeedAlertRow: View {
 
 // MARK: - 作品卡片（参考风格：16:9 封面 + 浮层 + 两行标题 + @作者·时间）
 
+/// 封面左上角的平台胶囊：品牌图标 + 平台名，所有作品统一这一个样式。
+/// 用材质底而不是纯黑底：浅色封面 / 深色封面都能读，跟着系统主题走。
+struct PlatformPill: View {
+    let platform: FeedPlatform
+
+    var body: some View {
+        HStack(spacing: 4) {
+            platform.brandIcon(11)
+            Text(platform.shortLabel)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .padding(.leading, 4)
+        .padding(.trailing, 7)
+        .padding(.vertical, 3)
+        .background(
+            Capsule().fill(.regularMaterial)
+        )
+        .overlay(
+            Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.7)
+        )
+        .shadow(color: .black.opacity(0.16), radius: 3, y: 1)
+    }
+}
+
 struct FeedCard: View {
     let item: FeedItem
     var onOpen: () -> Void
@@ -745,7 +771,7 @@ struct FeedCard: View {
         Color.clear
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
             .overlay {
-                if let cover = item.cover, let url = URL(string: cover) {
+                if let cover = item.cover, let url = FeedURL.url(cover) {
                     FillCover(url: url)
                         .scaleEffect(hovered ? 1.035 : 1)
                         .animation(Motion.soft, value: hovered)
@@ -756,6 +782,10 @@ struct FeedCard: View {
                                 .foregroundStyle(item.platform.tint.opacity(0.55))
                         )
                 }
+            }
+            .overlay(alignment: .topLeading) {
+                PlatformPill(platform: item.platform)
+                    .padding(7)
             }
             .overlay(alignment: .bottomLeading) {
                 if let views = item.views {
@@ -1208,10 +1238,9 @@ struct CandidateAvatar: View {
             if let image {
                 Image(nsImage: image).resizable().scaledToFill()
             } else {
-                platform.tint.opacity(0.20)
-                Text(String(fallback.prefix(1)))
-                    .font(.system(size: size * 0.42, weight: .semibold))
-                    .foregroundStyle(platform.tint)
+                // 没有头像时用平台品牌图标兜底：比一个首字母更能说明「这是哪家的作者」。
+                platform.tint.opacity(0.12)
+                platform.brandIcon(size * 0.62)
             }
         }
         .frame(width: size, height: size)
@@ -1221,7 +1250,8 @@ struct CandidateAvatar: View {
     }
 
     private func load() async {
-        guard let url, let u = URL(string: url) else { return }
+        // 统一规整：明文 http 会被 ATS 拦，带 `|` 的小红书头像 URL 直接解析失败。
+        guard let url, let u = FeedURL.url(url) else { return }
         if let hit = Self.cache.object(forKey: u as NSURL) { image = hit; return }
         if let disk = FeedCache.shared.cachedCover(u) {
             Self.cache.setObject(disk, forKey: u as NSURL)

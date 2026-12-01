@@ -34,8 +34,8 @@ final class FeedReaderModel: ObservableObject {
         return (0..<item.gallery.count).map { i in
             guard i < item.live.count else { return nil }
             let text = item.live[i].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty, let url = URL(string: text) else { return nil }
-            return url
+            guard !text.isEmpty else { return nil }
+            return FeedURL.url(text)
         }
     }
 
@@ -66,7 +66,7 @@ final class FeedReaderModel: ObservableObject {
         //    判定放宽一档：多图必然是图集；单图才可能是视频的封面兜底。
         let looksLikeAlbum = item.media == .images || item.gallery.count > 1
         if looksLikeAlbum, !item.gallery.isEmpty {
-            let imgs = item.gallery.compactMap { URL(string: $0) }
+            let imgs = item.gallery.compactMap { FeedURL.url($0) }
             if !imgs.isEmpty {
                 plan = .images(imgs, live: Self.alignedLive(item))
                 note = ""
@@ -100,11 +100,14 @@ final class FeedReaderModel: ObservableObject {
             note = "这条视频暂时取不到直链，可回原站观看。"
         }
 
-        // 6) 小红书：优先本地读全文 —— 笔记详情接口能拿到整组图片与视频直链，
+        // 6) 小红书：优先本地读全文 —— 详情能拿到整组图片、动图（实况）与视频直链，
         //    不再把用户丢进网页里看（图片笔记尤其受益：列表只给一张封面）。
         if item.platform == .xiaohongshu, let url = URL(string: item.link), url.isWebLink {
-            note = "正在读取笔记内容…"
-            let detail = await XhsWeb.shared.noteDetail(url: item.link)
+            // 只有真正指向「某篇笔记」的链接才值得开详情页；
+            // 列表没解析出 note_id 时 link 会退回主页，去读主页只会白等十几秒。
+            let isNoteLink = item.link.contains("/explore/") || item.link.contains("/discovery/item")
+            note = isNoteLink ? "正在读取笔记内容…" : ""
+            let detail = isNoteLink ? await XhsWeb.shared.noteDetail(url: item.link) : nil
             if let v = detail?.videoURL, let vu = URL(string: v) {
                 plan = .video(VideoSource(video: vu, audio: [],
                                           referer: "https://www.xiaohongshu.com",
@@ -112,15 +115,20 @@ final class FeedReaderModel: ObservableObject {
                 note = ""
                 return
             }
-            let imgs = (detail?.images ?? []).compactMap { URL(string: $0) }
+            let imgs = (detail?.images ?? []).compactMap { FeedURL.url($0) }
             if !imgs.isEmpty {
-                plan = .images(imgs, live: Array(repeating: nil, count: imgs.count))
+                let rawLive = detail?.live ?? []
+                let live: [URL?] = imgs.indices.map { i in
+                    guard i < rawLive.count, let s = rawLive[i] else { return nil }
+                    return FeedURL.url(s)
+                }
+                plan = .images(imgs, live: live)
                 note = ""
                 return
             }
             // 详情拿不到（匿名被验证码拦 / 网络慢）：至少把抓列表时的封面当单图看。
             if !item.gallery.isEmpty {
-                plan = .images(item.gallery.compactMap { URL(string: $0) }, live: [])
+                plan = .images(item.gallery.compactMap { FeedURL.url($0) }, live: [])
                 note = "笔记详情暂读不到，先看封面图。"
                 return
             }
@@ -135,7 +143,7 @@ final class FeedReaderModel: ObservableObject {
         // 7) 图集兜底：media 不是 images 但带了图（老缓存 / 外部源），也直接看
         if !item.gallery.isEmpty {
             let live = Self.alignedLive(item)
-            plan = .images(item.gallery.compactMap { URL(string: $0) }, live: live)
+            plan = .images(item.gallery.compactMap { FeedURL.url($0) }, live: live)
             return
         }
 
@@ -255,6 +263,7 @@ struct FeedReaderSheet: View {
     @StateObject private var model = FeedReaderModel()
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var feeds = FeedsStore.shared
+    @ObservedObject private var dl = FeedDownloader.shared
 
     /// 媒体真实宽高比（宽 / 高）。视频从 AVTrack 读，图片解码后读，拿不到就退回默认版式。
     @State private var aspect: CGFloat?
@@ -405,6 +414,8 @@ struct FeedReaderSheet: View {
                     .layoutPriority(-1)
             }
 
+            downloadButton
+
             // 明确的关闭按钮：图标 + 文字，任何平台都长一样，Esc 同效。
             Button { close() } label: {
                 HStack(spacing: 4) {
@@ -425,6 +436,106 @@ struct FeedReaderSheet: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+    }
+
+    // MARK: 下载
+
+    /// 当前这条能下载什么：图集存整组图 + 实况片段，视频存单个 mp4。
+    private var downloadPayload: FeedDownloader.Payload {
+        var p = FeedDownloader.Payload(title: item.title,
+                                       platform: item.platform,
+                                       referer: downloadReferer)
+        switch model.plan {
+        case .images(let urls, let live):
+            p.images = urls
+            p.live = live
+        case .video(let src):
+            p.video = src.video
+            if let r = src.referer { p.referer = r }
+        case .bilibili(let src):
+            // DASH：画面与声音分开取，下载时合成一个 mp4。没有分轨就用 mp4 兜底线路。
+            if let q = src.defaultQuality {
+                p.video = q.video
+                p.audio = q.audio.first
+            } else if let mp4 = src.mp4Fallback {
+                p.video = mp4
+            }
+            p.referer = "https://www.bilibili.com"
+        default:
+            if let cover = item.cover, let u = FeedURL.url(cover) { p.images = [u] }
+        }
+        return p
+    }
+
+    private var downloadReferer: String? {
+        switch item.platform {
+        case .bilibili: return "https://www.bilibili.com"
+        case .douyin: return "https://www.douyin.com/"
+        case .coolapk: return CoolapkEditor.pageURL
+        case .xiaohongshu, .external: return nil
+        }
+    }
+
+    private var downloadButton: some View {
+        let phase = dl.phase(item.id)
+        let enabled = downloadPayload.hasAnything
+        return Button {
+            dl.trigger(item.id, payload: downloadPayload)
+        } label: {
+            HStack(spacing: 4) {
+                switch phase {
+                case .running:
+                    ProgressView().controlSize(.mini).scaleEffect(0.7).frame(width: 10, height: 10)
+                case .finished(_, let skipped):
+                    Image(systemName: skipped > 0 ? "checkmark.circle.badge.questionmark" : "checkmark.circle")
+                        .font(.system(size: 10))
+                        .foregroundStyle(skipped > 0 ? Palette.warn : Palette.online)
+                    Text(skipped > 0 ? "已下 \(downloadCount - skipped) 项" : "已下载")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                default:
+                    Icon.download.body(size: 10)
+                        .foregroundStyle(enabled ? Palette.accent : Color.secondary)
+                }
+                if case .idle = phase {
+                    Text("下载").font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(enabled ? Palette.accent : Color.secondary)
+                } else if case .failed = phase {
+                    Text("重试").font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Palette.warn)
+                } else if case .running(let done, let total) = phase {
+                    Text("\(done)/\(total)")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(Palette.accent)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.primary.opacity(0.06)))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .disabled(!enabled)
+        .help(downloadHint(phase))
+    }
+
+    private var downloadCount: Int {
+        let p = downloadPayload
+        return p.images.count + p.live.compactMap { $0 }.count + (p.video == nil ? 0 : 1)
+    }
+
+    private func downloadHint(_ phase: FeedDownloader.Phase) -> String {
+        switch phase {
+        case .idle: return "下载到「下载/个人工作台」，图片与实况各存一份"
+        case .running(let done, let total): return "正在下载 \(done)/\(total)"
+        case .finished(let folder, let skipped):
+            return (skipped > 0 ? "已完成，\(skipped) 项失败；" : "已下载；")
+                + "点一下在访达显示：\(folder.lastPathComponent)"
+        case .failed(let why): return "下载失败：\(why)"
+        }
     }
 
     private var headerKind: String {
@@ -682,7 +793,7 @@ private struct ReaderVideoPane: View {
         // 全屏窗口没有模糊封面所以一直正常）。封面只做低透明度平铺。
         ZStack {
             Color.black
-            if let poster, let u = URL(string: poster) {
+            if let poster, let u = FeedURL.url(poster) {
                 FillCover(url: u)
                     .opacity(0.18)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -778,6 +889,8 @@ private struct ReaderGalleryPane: View {
     @State private var playingLive = false
     /// 实况片段的下载 / 播放状态。
     @StateObject private var clip = LiveClipModel()
+    /// 翻到实况图就自动播（可在工具条里关掉，偏好记在本地）。
+    @AppStorage("feeds.liveAutoplay") private var autoLive = true
 
     /// 底部工具条高度（含分隔线）：算卡高时外层已经预留，这里保持一致。
     static let barHeight: CGFloat = 34
@@ -835,9 +948,35 @@ private struct ReaderGalleryPane: View {
                     arrow(.chevron) { step(1) }
                 }
                 .padding(.horizontal, 10)
+
+                // 左上角实况角标：告诉用户「这张会动」，点它就播 / 停。
+                // 以前只有底部工具条一个小按钮，实况图看着和静态图没区别。
+                if liveClip != nil {
+                    Button { toggleLive() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: playingLive ? "livephoto.play" : "livephoto")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(playingLive ? "实况播放中" : "实况")
+                                .font(.system(size: 9.5, weight: .medium))
+                        }
+                        .foregroundStyle(.white.opacity(0.95))
+                        .padding(.horizontal, 7).padding(.vertical, 3.5)
+                        .background(Capsule().fill(.black.opacity(playingLive ? 0.55 : 0.42)))
+                        .overlay(Capsule().strokeBorder(.white.opacity(playingLive ? 0.28 : 0.12),
+                                                       lineWidth: 0.8))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(10)
+                    .help(playingLive ? "暂停实况片段" : "播放实况片段")
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
+            .onAppear { syncLive() }
+            .onChange(of: index) { _ in syncLive() }
+            .onChange(of: autoLive) { _ in syncLive() }
 
             Rectangle().fill(Palette.hairline).frame(height: 1)
 
@@ -852,16 +991,9 @@ private struct ReaderGalleryPane: View {
                 }
                 .buttonStyle(.plain)
 
-                if let source = liveClip {
+                if liveClip != nil {
                     Divider().frame(height: 12)
-                    Button {
-                        withAnimation(Motion.soft) { playingLive.toggle() }
-                        if playingLive {
-                            clip.load(source)
-                        } else {
-                            clip.stop()
-                        }
-                    } label: {
+                    Button { toggleLive() } label: {
                         HStack(spacing: 4) {
                             Image(systemName: playingLive ? "livephoto.play" : "livephoto")
                                 .font(.system(size: 9.5))
@@ -871,6 +1003,20 @@ private struct ReaderGalleryPane: View {
                     }
                     .buttonStyle(.plain)
                     .help("实况照片：按一下播放动态片段")
+
+                    // 自动播放偏好：长图集里连着看实况时不用一张张点。
+                    Button {
+                        autoLive.toggle()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: autoLive ? "wand.and.stars" : "wand.and.stars.inverse")
+                                .font(.system(size: 9))
+                            Text("自动").font(.system(size: 9.5))
+                        }
+                        .foregroundStyle(autoLive ? Palette.accent : Color.secondary.opacity(0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .help(autoLive ? "翻到实况图自动播放（点一下关掉）" : "翻到实况图不自动播放")
                 }
 
                 Divider().frame(height: 12)
@@ -931,6 +1077,24 @@ private struct ReaderGalleryPane: View {
         zoomed = false
         playingLive = false
         clip.stop()
+    }
+
+    /// 播放 / 暂停当前这张的实况片段。
+    private func toggleLive() {
+        guard let src = liveClip else { return }
+        withAnimation(Motion.soft) { playingLive.toggle() }
+        if playingLive { clip.load(src) } else { clip.stop() }
+    }
+
+    /// 翻页后同步实况状态：开了「自动」就直接播，关掉就停在静态图。
+    private func syncLive() {
+        guard autoLive, let src = liveClip else {
+            playingLive = false
+            clip.stop()
+            return
+        }
+        playingLive = true
+        clip.load(src)
     }
 
     private func arrow(_ icon: Icon, action: @escaping () -> Void) -> some View {
@@ -1822,7 +1986,7 @@ private struct ReaderExternalPane: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            if let cover, let u = URL(string: cover) {
+            if let cover, let u = FeedURL.url(cover) {
                 FillCover(url: u)
                     .frame(maxWidth: 260, maxHeight: 300)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))

@@ -235,6 +235,16 @@ final class DouyinWeb: NSObject {
                   lvs.push(lv);
                 }
               }
+              // 时长：抖音给的是**毫秒**（video.duration / bit_rate 里都是 ms）。
+              // 以前原样当秒存，卡片上 30 秒的片子会显示成 500:00 —— 这就是「时长不准」。
+              // 这里统一折成秒；拿不到再退回 aweme 级 duration。
+              var durMs = v.duration || a.duration || 0;
+              if (!durMs && v.bit_rate && v.bit_rate.length) {
+                durMs = v.bit_rate[0].play_addr && v.bit_rate[0].play_addr.duration
+                  ? v.bit_rate[0].play_addr.duration : 0;
+              }
+              var durS = Math.round(durMs / 1000);
+              if (durS > 36 * 3600) { durS = 0; }
               out.push({
                 id: id,
                 d: a.desc || '',
@@ -243,7 +253,7 @@ final class DouyinWeb: NSObject {
                 p: play || '',
                 i: imgs,
                 l: lvs,
-                du: (v.duration || 0),
+                du: durS,
                 dg: (a.statistics && a.statistics.digg_count) || 0,
                 pc: (a.statistics && a.statistics.play_count) || 0,
                 ty: a.aweme_type || 0

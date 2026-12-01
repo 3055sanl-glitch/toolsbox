@@ -77,6 +77,21 @@ final class FeedCache {
     var itemsFileURL: URL { itemsFile }
     var coversURL: URL { covers }
 
+    /// 读盘后统一规整图片地址（老数据里 B 站封面/头像是明文 http，ATS 会直接拦掉）。
+    /// 只改内存，不立刻回写 —— 下次正常保存时会带进磁盘。
+    static func normalized(_ items: [FeedItem]) -> [FeedItem] {
+        items.map { item in
+            var copy = item
+            copy.cover = FeedURL.normalized(item.cover)
+            copy.gallery = item.gallery.compactMap { FeedURL.normalized($0) }
+            copy.live = item.live.map { FeedURL.normalized($0) ?? "" }
+            copy.mediaURL = FeedURL.normalized(item.mediaURL)
+            copy.authorAvatar = FeedURL.normalized(item.authorAvatar)
+            copy.duration = FeedDuration.display(item.duration, platform: item.platform)
+            return copy
+        }
+    }
+
     // MARK: - 作品清单
 
     private struct ItemsEnvelope: Codable {
