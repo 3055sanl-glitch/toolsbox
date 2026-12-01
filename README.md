@@ -27,6 +27,9 @@ SwiftUI 原生界面 + 内嵌 Rust 后端，产出单个 Intel x86_64 的 `.dmg`
 后端是独立守护进程承载的 axum 服务，协议见 `docs/api-contract.md`。
 
 > 施工依据见 `docs/施工计划包-README.md`；最高优先级约束见 `AGENTS.md`。
+>
+> 代码仓库：<https://github.com/3055sanl-glitch/toolsbox>（只含源码与文档，不含安装包；
+> 推送走 `scripts/push_snapshot.sh`，不带本地大文件历史）
 
 ---
 
