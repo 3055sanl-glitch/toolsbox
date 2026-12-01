@@ -51,6 +51,19 @@ if git -C "$SNAP" diff --cached --quiet; then
   echo "无变化，跳过推送"
   exit 0
 fi
+
+# 提交前隐私闸门：只要快照里混进本地数据库 / 登录态 / 个人路径，直接中止。
+# 真遇到误报可以 PRIVACY_SKIP=1 临时放行，但请先确认那一行确实不是用户数据。
+if [ "${PRIVACY_SKIP:-0}" = "1" ]; then
+  echo "== 隐私自检：已跳过（PRIVACY_SKIP=1）"
+else
+  echo "== 隐私自检"
+  if ! bash "$ROOT/scripts/privacy_scan.sh" "$SNAP"; then
+    echo "✗ 快照里发现不该公开的内容，已中止推送（未做任何远程操作）"
+    exit 1
+  fi
+fi
+
 git -C "$SNAP" -c user.name="$(git config user.name || echo workbench)" \
                -c user.email="$(git config user.email || echo workbench@localhost)" \
                commit -q -m "$MSG"

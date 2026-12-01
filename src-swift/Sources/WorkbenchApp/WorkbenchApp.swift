@@ -82,6 +82,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             BackupSelfTest.runAndExit()
             return
         }
+        // 阅读器分流自测：图集 / 实况不能被背景音乐直链劫持（`--feed-selftest`）。
+        if LaunchConfig.flag("feed-selftest") {
+            FeedPlanSelfTest.runAndExit()
+            return
+        }
 
         // 单实例：双击两次 / 重复 open 时不再叠出第二个窗口，直接把已有窗口叫到前面。
         // （命令行带测试参数的场景除外，那些是一次性任务，不参与窗口管理。）

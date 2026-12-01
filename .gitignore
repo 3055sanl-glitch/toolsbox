@@ -13,12 +13,9 @@ Cargo.lock
 /build/
 
 # 打包产物：.app 与 dmg 都是构建中间物，一律不进 git（安装包走 release 附件）
-/dist/*.app/
-/dist/*.dmg
-
-
-# 本地运行数据（含聊天记录，绝不进 git）
-/Workbench/
+/dist/
+*.dmg
+*.app/
 
 # GPL 交叉验证目录（若手动下载）
 *DO-NOT-USE*/
@@ -26,3 +23,45 @@ Cargo.lock
 # 系统
 .DS_Store
 *.log
+
+# ══════════════════════════════════════════════════════════════
+# 本地数据与隐私：**任何**用户数据都不许进仓库
+# App 运行时数据在 ~/Library/Application Support/cn.workbench.swift
+# 和 ~/Workbench 下，与仓库无关；下面这些是防止误 add 的兜底规则。
+# ══════════════════════════════════════════════════════════════
+
+# 运行时数据库（聊天 / 备忘 / 订阅 / 文件索引 / AI 会话）
+/Workbench/
+/WorkbenchData/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# 登录态、密钥、令牌、证书
+.env
+.env.*
+secrets*
+*secret*.json
+*cookie*
+cookies*.txt
+*.pem
+*.key
+*.p12
+*.mobileprovision
+*token*.json
+
+# 抓包 / 调试落盘（wb_*.json 之类）
+wb_*.json
+
+# 用户文件、导出与备份
+/Backups/
+/exports/
+/backup/
+*.zip
+
+# 个人路径与证书导出（构建脚本产物）
+*.cer

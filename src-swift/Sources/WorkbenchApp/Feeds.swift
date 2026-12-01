@@ -428,8 +428,11 @@ final class FeedsStore: ObservableObject {
     }
 
     /// 缓存过期了但还没重新抓 —— 界面提示「先看缓存 / 立即刷新」。
+    /// 一条都没有（刚清缓存 / 首次启动）也算需要抓：否则打开就是一片空白，
+    /// 「新鲜度」是 `.none`，以前这里返回 false，用户得自己点一下刷新。
     var cacheNeedsRefresh: Bool {
-        cacheStats.freshness == .stale || cacheStats.freshness == .expired
+        if items.isEmpty, !authors.isEmpty { return true }
+        return cacheStats.freshness == .stale || cacheStats.freshness == .expired
     }
 
     // MARK: 平台维度
@@ -1065,7 +1068,10 @@ enum WorksProvider {
                             summary: post.desc,
                             publishedAt: post.createdAt.map { ISO8601DateFormatter().string(from: $0) } ?? "",
                             media: media,
-                            mediaURL: play.isEmpty ? nil : play,
+                            // 图集/实况的 `a.video.play_addr` 是**背景音乐**（.mp3），
+                            // 当视频直链给阅读器会去播一首歌：黑屏只有声音，看着就像「打不开」。
+                            // 图集一律不走 mediaURL，图片链接走 gallery。
+                            mediaURL: (isGallery || play.isEmpty) ? nil : play,
                             gallery: gallery,
                             live: live,
                             likes: nil,

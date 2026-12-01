@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import AVFoundation
+import CryptoKit
 import WebKit
 
 // MARK: - 主体类型
@@ -59,8 +60,22 @@ final class FeedReaderModel: ObservableObject {
             return
         }
 
-        // 3) 抓作品时已经带回来了直链
-        if let raw = item.mediaURL, let url = URL(string: raw) {
+        // 3) 图集 / 实况：必须在「直链」之前判断。
+        //    老缓存里图集也带着 mediaURL，而那个地址其实是抖音的背景音乐 mp3，
+        //    先走直链就会把一首歌当视频播：黑屏、只有声音 —— 实况「打不开」就是这么来的。
+        //    判定放宽一档：多图必然是图集；单图才可能是视频的封面兜底。
+        let looksLikeAlbum = item.media == .images || item.gallery.count > 1
+        if looksLikeAlbum, !item.gallery.isEmpty {
+            let imgs = item.gallery.compactMap { URL(string: $0) }
+            if !imgs.isEmpty {
+                plan = .images(imgs, live: Self.alignedLive(item))
+                note = ""
+                return
+            }
+        }
+
+        // 4) 抓作品时已经带回来了直链
+        if item.media != .images, let raw = item.mediaURL, let url = URL(string: raw) {
             plan = .video(VideoSource(video: url,
                                       audio: [],
                                       referer: item.platform == .bilibili
@@ -69,7 +84,7 @@ final class FeedReaderModel: ObservableObject {
             return
         }
 
-        // 4) 抖音视频：列表接口不再给 play_addr，点开时去分享页现取一次。
+        // 5) 抖音视频：列表接口不再给 play_addr，点开时去分享页现取一次。
         //    图集 / 实况（aweme_type 68/150/2）在抓取阶段就分流成 images，不会走到这里。
         if item.platform == .douyin, item.media == .video {
             note = "正在解析抖音视频地址…"
@@ -85,7 +100,7 @@ final class FeedReaderModel: ObservableObject {
             note = "这条视频暂时取不到直链，可回原站观看。"
         }
 
-        // 5) 小红书：优先本地震读 —— 笔记详情接口能拿到整组图片与视频直链，
+        // 6) 小红书：优先本地读全文 —— 笔记详情接口能拿到整组图片与视频直链，
         //    不再把用户丢进网页里看（图片笔记尤其受益：列表只给一张封面）。
         if item.platform == .xiaohongshu, let url = URL(string: item.link), url.isWebLink {
             note = "正在读取笔记内容…"
@@ -117,21 +132,21 @@ final class FeedReaderModel: ObservableObject {
             note = "小红书笔记需要登录才能读全文。"
         }
 
-        // 6) 图集：有图就直接在应用内看图集，不需要登录态
+        // 7) 图集兜底：media 不是 images 但带了图（老缓存 / 外部源），也直接看
         if !item.gallery.isEmpty {
             let live = Self.alignedLive(item)
             plan = .images(item.gallery.compactMap { URL(string: $0) }, live: live)
             return
         }
 
-        // 7) 纯文字动态
+        // 8) 纯文字动态
         let body = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
         if item.media == .text, !body.isEmpty {
             plan = .text(body)
             return
         }
 
-        // 8) 兜底：外链
+        // 9) 兜底：外链
         if let url = URL(string: item.link), url.isWebLink {
             let reason: String
             switch item.platform {
@@ -761,6 +776,8 @@ private struct ReaderGalleryPane: View {
     @State private var sentAspect: CGFloat?
     /// 当前这张是否在放实况片段。
     @State private var playingLive = false
+    /// 实况片段的下载 / 播放状态。
+    @StateObject private var clip = LiveClipModel()
 
     /// 底部工具条高度（含分隔线）：算卡高时外层已经预留，这里保持一致。
     static let barHeight: CGFloat = 34
@@ -779,11 +796,36 @@ private struct ReaderGalleryPane: View {
                     .id(index)
 
                     // 实况：点「实况」把短片叠在静态图上循环播；再点回到静态图。
-                    if playingLive, let clip = liveClip {
-                        LiveClipView(url: clip)
-                            .id(clip)
-                            .allowsHitTesting(false)
-                            .transition(.opacity)
+                    // 片段先落盘再播（见 LiveClipModel）：抖音直链 302 到签名 CDN，
+                    // 直接丢给 AVPlayer 会静默失败，只剩一张黑屏。
+                    if playingLive, let source = liveClip {
+                        if let file = clip.file {
+                            LiveClipView(url: file)
+                                .id(file)
+                                .allowsHitTesting(false)
+                                .transition(.opacity)
+                        } else if clip.failed {
+                            VStack(spacing: 8) {
+                                Image(systemName: "livephoto.slash")
+                                    .font(.system(size: 26, weight: .light))
+                                Text("这段实况没取到动态片段")
+                                    .font(.system(size: 12, weight: .medium))
+                                Text("静态图还能看，或回原站看实况")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.white.opacity(0.65))
+                                Button("重试") { clip.load(source) }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .padding(.horizontal, 12).padding(.vertical, 5)
+                                    .background(Capsule().fill(.white.opacity(0.16)))
+                            }
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(18)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(.black.opacity(0.55)))
+                        } else {
+                            ProgressView().controlSize(.small).tint(.white)
+                        }
                     }
                 }
 
@@ -810,10 +852,15 @@ private struct ReaderGalleryPane: View {
                 }
                 .buttonStyle(.plain)
 
-                if liveClip != nil {
+                if let source = liveClip {
                     Divider().frame(height: 12)
                     Button {
                         withAnimation(Motion.soft) { playingLive.toggle() }
+                        if playingLive {
+                            clip.load(source)
+                        } else {
+                            clip.stop()
+                        }
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: playingLive ? "livephoto.play" : "livephoto")
@@ -845,7 +892,9 @@ private struct ReaderGalleryPane: View {
                 if urls.count > 1, width > 560 {
                     HStack(spacing: 4) {
                         ForEach(Array(urls.prefix(12).enumerated()), id: \.offset) { i, u in
-                            Button { index = i; zoomed = false; playingLive = false } label: {
+                            Button {
+                                index = i; zoomed = false; playingLive = false; clip.stop()
+                            } label: {
                                 FillCover(url: u)
                                     .frame(width: 22, height: 22)
                                     .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
@@ -881,6 +930,7 @@ private struct ReaderGalleryPane: View {
         index = min(max(index + d, 0), urls.count - 1)
         zoomed = false
         playingLive = false
+        clip.stop()
     }
 
     private func arrow(_ icon: Icon, action: @escaping () -> Void) -> some View {
@@ -895,8 +945,107 @@ private struct ReaderGalleryPane: View {
     }
 }
 
+/// 实况片段的取用状态。
+///
+/// 以前直接把抖音直链塞 `AVPlayerItem(url:)`：那个地址会 302 到签名 CDN，
+/// AVPlayer 自带的加载器不认我们补的 Referer/UA，失败也不抛错 —— 表现就是
+/// 「点了实况没反应 / 一直是黑屏」。现在先用 URLSession 下到本地再播：
+/// 成功有文件、失败能说清原因，重复播放也不耗流量。
+@MainActor
+private final class LiveClipModel: ObservableObject {
+    @Published private(set) var file: URL?
+    @Published private(set) var failed = false
+
+    private var current: URL?
+    private var task: Task<Void, Never>?
+
+    func load(_ url: URL) {
+        // 已经在播这一条就不用重复下；失败 / 重新点「实况」时允许再试一次。
+        if current == url, file != nil { return }
+        current = url
+        file = nil
+        failed = false
+        task?.cancel()
+        task = Task { [weak self] in
+            let local = await LiveClipCache.shared.local(for: url)
+            guard !Task.isCancelled, let self, self.current == url else { return }
+            if let local {
+                self.file = local
+            } else {
+                self.failed = true
+            }
+        }
+    }
+
+    func stop() {
+        task?.cancel()
+        task = nil
+        current = nil
+        file = nil
+        failed = false
+    }
+}
+
+/// 实况片段的磁盘缓存（`cache/live/<sha256>.mp4`）。
+/// 顺带做一次轻量清理：7 天没碰过的片段直接删，避免无声涨到几百兆。
+actor LiveClipCache {
+    static let shared = LiveClipCache()
+
+    private let fm = FileManager.default
+    private let dir: URL
+    private let ttl: TimeInterval = 7 * 24 * 3600
+
+    private init() {
+        let base = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        dir = base
+            .appendingPathComponent("cn.workbench.swift", isDirectory: true)
+            .appendingPathComponent("cache", isDirectory: true)
+            .appendingPathComponent("live", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    func local(for url: URL) async -> URL? {
+        prune()
+        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+        let name = digest.map { String(format: "%02x", $0) }.joined()
+        let dst = dir.appendingPathComponent("\(name).mp4")
+        if let size = (try? dst.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 4096 {
+            return dst
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        // 抖音 CDN 认这两样；缺了会 403 或返回一段 0 字节的壳。
+        req.setValue("https://www.douyin.com/", forHTTPHeaderField: "Referer")
+        req.setValue(FeedCache.browserUA, forHTTPHeaderField: "User-Agent")
+
+        guard let (tmp, resp) = try? await URLSession.shared.download(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let size = (try? tmp.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 4096
+        else { return nil }
+
+        try? fm.removeItem(at: dst)
+        guard (try? fm.moveItem(at: tmp, to: dst)) != nil else { return nil }
+        return dst
+    }
+
+    private func prune() {
+        let cutoff = Date().addingTimeInterval(-ttl)
+        let names = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+        for n in names {
+            let u = dir.appendingPathComponent(n)
+            guard let m = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            else { continue }
+            if m < cutoff { try? fm.removeItem(at: u) }
+        }
+    }
+}
+
 /// 实况照片的动态片段：静音循环播放，铺在静态图上面。
 private struct LiveClipView: NSViewRepresentable {
+    /// 本地文件（已落盘的片段），不是网络地址。
     let url: URL
 
     func makeNSView(context: Context) -> LiveClipHost {
@@ -907,6 +1056,10 @@ private struct LiveClipView: NSViewRepresentable {
 
     func updateNSView(_ host: LiveClipHost, context: Context) {
         host.play(url)
+    }
+
+    static func dismantleNSView(_ host: LiveClipHost, coordinator: ()) {
+        host.stop()
     }
 }
 
@@ -938,6 +1091,7 @@ final class LiveClipHost: NSView {
 
     deinit {
         if let loopObserver { NotificationCenter.default.removeObserver(loopObserver) }
+        player.pause()
     }
 
     override func layout() {
@@ -957,7 +1111,12 @@ final class LiveClipHost: NSView {
         player.replaceCurrentItem(with: AVPlayerItem(url: url))
         player.play()
     }
+
+    func stop() {
+        player.pause()
+    }
 }
+
 
 /// 可双击 / 捏合缩放的图片：拖动查看细节。
 /// 比例比显示区更“瘦长”时改走纵向滚动，避免长图被压成细条。
