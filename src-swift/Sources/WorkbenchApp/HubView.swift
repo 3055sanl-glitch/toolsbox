@@ -8,32 +8,38 @@ enum HubDestination {
 
 // MARK: - 中枢首页
 //
-// 定位：**个人中枢**的第一屏。它只回答四个问题——
-// 今天要做什么（待办）、周围有什么（设备）、有什么新内容（订阅）、机器还好吗（资源）。
-// 不放聊天：聊天在「协作」里，首页不承担社交入口的叙事。
+// v0.6.25：改成**模块化小组件**布局（对齐 iOS / macOS 小组件的心智）。
 //
-// v0.6.18 版式：页头 → 四张等高档卡（自适应 1/2 列）→ 快捷入口条。
-// 卡片内部统一「标题行 / 分隔线 / 内容行」，四张卡的行高与缩进一致。
+// - 首页不再写死四张卡，而是一组可增删、可换尺寸、可拖动排序的小组件；
+// - 每个小组件都是一块功能的「窗口」：待办、订阅、便签、局域网、资源、天气、
+//   黄历、诗词、快捷入口、曲线、一起看、传文件、AI；诗词与日期/黄历/天气从
+//   「协作」搬到了这里（协作只做聊天）；
+// - 布局落 UserDefaults，首次给一套默认排版，随时可以恢复默认。
 
 struct HubView: View {
     @EnvironmentObject var store: Store
     @ObservedObject private var feeds = FeedsStore.shared
     @ObservedObject private var monitor = SystemMonitor.shared
+    @ObservedObject private var layoutStore = HubLayoutStore.shared
     @Environment(\.layout) private var layout
 
     var onGo: (HubDestination) -> Void
 
     @State private var todos: [TodoItem] = TodoCache.items
+    @State private var editing = false
+    @State private var picking = false
 
     private var open: [TodoItem] { todos.filter { $0.deletedAt == nil && !$0.done } }
-    private var overdue: [TodoItem] { open.filter { (TodoDue.parse($0.due).map { $0 < Date() }) ?? false } }
+    private var overdue: [TodoItem] {
+        open.filter { (TodoDue.parse($0.due).map { $0 < Date() }) ?? false }
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: layout.gap) {
                 header
                 grid
-                quickActions
+                if editing { editFooter }
             }
             .padding(.horizontal, layout.pagePad)
             .padding(.top, Metric.titlebarInset - 4)
@@ -49,13 +55,18 @@ struct HubView: View {
         .onReceive(NotificationCenter.default.publisher(for: .todoChangedRemote)) { _ in
             Task { await reload() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .hubMoveWidget)) { note in
+            guard let payload = note.object as? (HubWidgetKind, Int) else { return }
+            withAnimation(Motion.snap) { layoutStore.move(payload.0, by: payload.1) }
+        }
+        .sheet(isPresented: $picking) {
+            HubWidgetPicker()
+                .environmentObject(store)
+        }
     }
 
     // MARK: 页头
 
-    /// 页头只留两层信息：一句问候 + 一行「今天的状态」。
-    /// 以前是 4 个彩色 Chip 横着排，窄窗口会挤成两行、颜色也各说各话；
-    /// 现在统一成一句可点的摘要，逾期单独用危险色点出来。
     private var header: some View {
         HStack(alignment: .top, spacing: Space.xl) {
             VStack(alignment: .leading, spacing: Space.m) {
@@ -72,16 +83,41 @@ struct HubView: View {
                 }
             }
             Spacer(minLength: Space.l)
-            HStack(spacing: Space.m) {
-                WeatherChip()
-                TodayBadge()
+            HStack(spacing: Space.s) {
+                Button {
+                    withAnimation(Motion.snap) { editing.toggle() }
+                    if !editing { picking = false }
+                } label: {
+                    HStack(spacing: 4) {
+                        Icon.settings.body(size: 9)
+                        Text(editing ? "完成" : "编辑")
+                            .font(Type.caption)
+                    }
+                    .padding(.horizontal, Space.m)
+                    .frame(height: 24)
+                    .background(Capsule().fill(editing ? Palette.accent.opacity(0.16)
+                                                      : Color.primary.opacity(0.05)))
+                    .foregroundStyle(editing ? Palette.accent : Color.secondary)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(editing ? "退出编辑" : "编辑中枢布局：换尺寸、删除、拖动排序")
+
+                Button { picking = true } label: {
+                    Icon.plus.body(size: 10)
+                        .foregroundStyle(Palette.accent)
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Palette.accent.opacity(0.12)))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("添加小组件")
             }
             .padding(.top, 4)
         }
         .padding(.bottom, Space.xs)
     }
 
-    /// 待办摘要：有未完成就点数字，全清空就表扬一句。
     private var summaryPill: some View {
         Group {
             if open.isEmpty {
@@ -104,7 +140,6 @@ struct HubView: View {
         }
     }
 
-    /// 页头右侧的「设备 / 内容」计数：与待办摘要同一行、同一字号，不再各占一个彩色胶囊。
     private var statusLine: some View {
         HStack(spacing: Space.s) {
             if !store.otherPeers.isEmpty {
@@ -147,235 +182,109 @@ struct HubView: View {
         }
     }
 
-    // MARK: 卡片网格
+    // MARK: 小组件网格
 
     private var grid: some View {
-        LazyVGrid(
-            columns: [GridItem(.flexible(), spacing: layout.gap),
-                      GridItem(.flexible(), spacing: layout.gap)],
-            alignment: .leading,
-            spacing: layout.gap
-        ) {
-            // 每张卡都撑满整行高度：同一行两张卡等高，边线、分隔线才对得齐。
-            todoCard.frame(maxWidth: .infinity, maxHeight: .infinity)
-            deviceCard.frame(maxWidth: .infinity, maxHeight: .infinity)
-            feedCard.frame(maxWidth: .infinity, maxHeight: .infinity)
-            systemCard.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    private var cardHeight: CGFloat { layout.isWide ? 200 : (layout.isCompact ? 168 : 184) }
-
-    // MARK: 待办卡
-
-    private var todoCard: some View {
-        SectionCard(title: "待办",
-                    subtitle: open.isEmpty ? "清空了" : "\(open.count) 项未完成",
-                    icon: .todo,
-                    tint: Palette.accent,
-                    minHeight: cardHeight,
-                    trailing: {
-            CardAction(text: "全部") { onGo(.todo) }
-        }) {
-            if open.isEmpty {
-                emptyHint("没有未完成的待办", "加一条，勾掉一条，就这样。",
-                          action: ("新建待办", { onGo(.todo) }))
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(open.sorted { dueRank($0) < dueRank($1) }.prefix(4))) { item in
-                        HubRow(action: { Task { await toggle(item) } }) {
-                            Icon.circle.body(size: 12).foregroundStyle(.tertiary)
-                            Text(item.title)
-                                .font(Type.callout)
-                                .lineLimit(1)
-                            Spacer(minLength: Space.xs)
-                            if let due = TodoDue.label(item.due) {
-                                Text(due.text)
-                                    .font(Type.caption)
-                                    .foregroundStyle(due.overdue ? Palette.danger : Color.secondary)
-                            }
-                        }
-                        .help("勾选完成")
-                    }
-                }
+        VStack(spacing: layout.gap) {
+            ForEach(HubRowPlan.plan(layoutStore.items)) { row in
+                rowView(row)
             }
         }
     }
 
-    /// 窄卡片里省掉协议头，地址就不会折成两行。
-    private func shortAddress(_ raw: String) -> String {
-        raw.replacingOccurrences(of: "http://", with: "")
-    }
-
-    /// 有日期的排前面（按时间），没日期的排后面。
-    private func dueRank(_ item: TodoItem) -> Double {
-        TodoDue.parse(item.due)?.timeIntervalSince1970 ?? .greatestFiniteMagnitude
-    }
-
-    // MARK: 设备卡
-
-    private var deviceCard: some View {
-        SectionCard(title: "局域网",
-                    subtitle: store.otherPeers.isEmpty ? "只看到本机" : "\(store.otherPeers.count) 台在线",
-                    icon: .wifi,
-                    tint: Palette.online,
-                    minHeight: cardHeight,
-                    trailing: {
-            CardAction(text: "协作") { onGo(.collaborate) }
-        }) {
-            VStack(spacing: 0) {
-                HubRow(action: nil) {
-                    Circle().fill(Palette.online).frame(width: 6, height: 6)
-                    Text(store.device.name.isEmpty ? "本机" : store.device.name)
-                        .font(Type.callout)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                    Spacer(minLength: Space.xs)
-                    Text(shortAddress(store.device.lanAddress))
-                        .font(Type.mono)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .layoutPriority(-1)
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(store.device.lanAddress, forType: .string)
-                    } label: {
-                        Icon.copy.body(size: 10).foregroundStyle(.secondary)
-                            .frame(width: 18, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("复制地址")
-                }
-
-                ForEach(store.otherPeers.prefix(3)) { peer in
-                    HubRow(action: nil) {
-                        Circle().fill(Palette.online.opacity(0.7)).frame(width: 6, height: 6)
-                        Text(peer.name).font(Type.callout).lineLimit(1)
-                        Spacer(minLength: Space.xs)
-                        Text("\(peer.ip):\(peer.port)")
-                            .font(Type.mono)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if store.otherPeers.isEmpty {
-                    emptyHint("同一 Wi-Fi 下打开本应用", "几秒内自动出现，不用输 IP。")
-                }
+    @ViewBuilder
+    private func rowView(_ row: HubRowPlan) -> some View {
+        switch row {
+        case .single(let item):
+            HStack(spacing: layout.gap) {
+                widgetView(item)
+                // 方形单占一行时留出半格：不让它被拉成整行（否则和长方形没区别）。
+                if item.size == .square { Color.clear.frame(maxWidth: .infinity) }
+            }
+        case .pair(let a, let b):
+            HStack(spacing: layout.gap) {
+                widgetView(a)
+                widgetView(b)
             }
         }
     }
 
-    // MARK: 订阅卡
-
-    private var feedCard: some View {
-        SectionCard(title: "订阅",
-                    subtitle: feeds.newCount > 0 ? "\(feeds.newCount) 条未看" : "\(feeds.items.count) 条已缓存",
-                    icon: .reader,
-                    tint: Palette.warn,
-                    minHeight: cardHeight,
-                    trailing: {
-            CardAction(text: "去翻") { onGo(.feeds) }
-        }) {
-            if feeds.items.isEmpty {
-                emptyHint("还没关注任何作者", "加上一个主页链接，作品会按时出现在这里。",
-                          action: ("去添加订阅源", { onGo(.feeds) }))
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(feeds.items.prefix(3))) { item in
-                        HubRow(action: { store.feedReader = item }) {
-                            // 品牌图标代替文字胶囊：三行里平台色块长度不一，最容易显乱的是它。
-                            item.platform.brandIcon(15)
-                            Text(item.title).font(Type.callout).lineLimit(1)
-                            Spacer(minLength: Space.xxs)
-                            Text(item.author)
-                                .font(Type.caption)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
+    private func widgetView(_ item: HubWidgetItem) -> some View {
+        HubWidgetShell(item: item,
+                       subtitle: subtitle(for: item.kind),
+                       editing: editing,
+                       onOpen: { open(item.kind) },
+                       onCycleSize: { withAnimation(Motion.snap) { layoutStore.cycleSize(item.kind) } },
+                       onRemove: { withAnimation(Motion.snap) { layoutStore.remove(item.kind) } }) {
+            HubWidgetBody(item: item, onGo: onGo)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: item.size.height(compact: layout.isCompact))
+        .draggable(item.kind.rawValue) {
+            Text(item.kind.title)
+                .font(Type.caption)
+                .padding(6)
+                .background(Capsule().fill(Palette.accent.opacity(0.15)))
+        }
+        .dropDestination(for: String.self) { payload, _ in
+            guard let raw = payload.first,
+                  let kind = HubWidgetKind(rawValue: raw), kind != item.kind else { return false }
+            withAnimation(Motion.snap) { layoutStore.move(kind: kind, before: item.kind) }
+            return true
         }
     }
 
-    // MARK: 系统卡
-
-    private var systemCard: some View {
-        SectionCard(title: "本机",
-                    subtitle: "\(monitor.cores) 核 · 实时采样",
-                    icon: .cpu,
-                    tint: Palette.info,
-                    minHeight: cardHeight,
-                    trailing: {
-            CardAction(text: "详情") { onGo(.monitor) }
-        }) {
-            VStack(spacing: Space.l) {
-                MeterBar(label: "CPU", value: monitor.cpu,
-                         text: "\(Int(monitor.cpu * 100))%")
-                MeterBar(label: "内存",
-                         value: monitor.memoryTotal == 0 ? 0 : Double(monitor.memoryUsed) / Double(monitor.memoryTotal),
-                         text: monitor.memoryText)
-                MeterBar(label: "磁盘",
-                         value: monitor.diskTotal == 0 ? 0 : Double(monitor.diskUsed) / Double(monitor.diskTotal),
-                         text: monitor.diskText)
-            }
+    private func subtitle(for kind: HubWidgetKind) -> String {
+        switch kind {
+        case .todo: return open.isEmpty ? "清空了" : "\(open.count) 项未完成"
+        case .feeds: return feeds.newCount > 0 ? "\(feeds.newCount) 条未看" : "\(feeds.items.count) 条已缓存"
+        case .device: return store.otherPeers.isEmpty ? "只看到本机" : "\(store.otherPeers.count) 台在线"
+        case .system: return "\(monitor.cores) 核"
+        case .memo: return MemoStore.shared.memos.isEmpty ? "" : "\(MemoStore.shared.memos.count) 张"
+        case .weather: return store.weatherNow?.place ?? ""
+        case .monitor: return "近 90 秒"
+        case .ai: return store.aiProfiles.isEmpty ? "" : "\(store.aiProfiles.count) 个"
+        default: return ""
         }
     }
 
-    // MARK: 快捷动作
+    /// 点卡片：能直接进对应页面。
+    private func open(_ kind: HubWidgetKind) {
+        switch kind {
+        case .todo: onGo(.todo)
+        case .feeds: onGo(.feeds)
+        case .memo: onGo(.memo)
+        case .device, .ai: onGo(.collaborate)
+        case .system, .monitor: onGo(.monitor)
+        case .watch: onGo(.watch)
+        case .transfer: onGo(.transfer)
+        case .weather: store.requestedTab = .settings
+        case .almanac, .poem, .quick:
+            break   // 本身就是内容，不跳转
+        }
+    }
 
-    private var quickActions: some View {
-        VStack(alignment: .leading, spacing: Space.m) {
-            SectionLabel(text: "快捷") {
-                Text("⌘1–5 切换栏目")
+    // MARK: 编辑态页脚
+
+    private var editFooter: some View {
+        HStack(spacing: Space.m) {
+            Text("拖动卡片可排序 · 左上角胶囊换尺寸 · 右上角叉号删除")
+                .font(Type.caption)
+                .foregroundStyle(.tertiary)
+            Spacer(minLength: Space.m)
+            Button {
+                withAnimation(Motion.snap) { layoutStore.reset() }
+            } label: {
+                Text("恢复默认布局")
                     .font(Type.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, Space.m)
+                    .frame(height: 24)
+                    .background(Capsule().fill(Color.primary.opacity(0.05)))
             }
-
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Space.m), count: 4),
-                      spacing: Space.m) {
-                quick("新建待办", .todo) { onGo(.todo) }
-                quick("写便签", .memo) { onGo(.memo) }
-                quick("传文件", .transfer) { onGo(.transfer) }
-                quick("一起看", .play) { onGo(.watch) }
-            }
+            .buttonStyle(.plain)
         }
-    }
-
-    private func quick(_ title: String, _ icon: Icon, action: @escaping () -> Void) -> some View {
-        QuickAction(title: title, icon: icon, action: action)
-    }
-
-    private func emptyHint(_ title: String,
-                           _ detail: String,
-                           action: (title: String, run: () -> Void)? = nil) -> some View {
-        VStack(alignment: .leading, spacing: Space.s) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(Type.callout).fontWeight(.medium)
-                Text(detail)
-                    .font(Type.caption)
-                    .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let action {
-                Button {
-                    action.run()
-                } label: {
-                    Text(action.title)
-                        .font(Type.caption)
-                        .foregroundStyle(Palette.accent)
-                        .padding(.horizontal, Space.l)
-                        .frame(height: 24)
-                        .background(Capsule().fill(Palette.accent.opacity(0.10)))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, Space.s)
+        .padding(.top, Space.xs)
     }
 
     // MARK: 数据
@@ -388,11 +297,100 @@ struct HubView: View {
             TodoReminder.shared.reschedule(list)
         }
     }
+}
 
-    private func toggle(_ item: TodoItem) async {
-        let req = TodoPatchReq(title: nil, due: nil, done: !item.done, sort: nil, updatedAt: item.updatedAt)
-        let _: TodoItem? = try? await store.apiCall("/api/todos/\(item.id)", method: "PATCH", json: req)
-        await reload()
+// MARK: - 添加小组件
+
+/// 一个轻量选择面板：列出还没加进布局的小组件，点一下就加到末尾。
+struct HubWidgetPicker: View {
+    @ObservedObject private var layoutStore = HubLayoutStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    private let columns = [GridItem(.flexible(), spacing: Space.m),
+                           GridItem(.flexible(), spacing: Space.m)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.l) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("添加小组件").font(Type.heading)
+                    Text("共 \(HubWidgetKind.allCases.count) 个可用功能，已放 \(layoutStore.items.count) 个")
+                        .font(Type.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer()
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+
+            ScrollView {
+                if layoutStore.available.isEmpty {
+                    Text("所有小组件都已经在中枢上了。")
+                        .font(Type.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, Space.xxl)
+                } else {
+                    LazyVGrid(columns: columns, spacing: Space.m) {
+                        ForEach(layoutStore.available) { kind in
+                            tile(kind)
+                        }
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+
+            Divider()
+            HStack {
+                Text("布局会自动保存，随时可以恢复默认。")
+                    .font(Type.caption)
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button("恢复默认布局") {
+                    withAnimation(Motion.snap) { layoutStore.reset() }
+                }
+                .buttonStyle(.plain)
+                .font(Type.caption)
+                .foregroundStyle(Palette.accent)
+            }
+        }
+        .padding(Space.xl)
+        .frame(width: 520, height: 480)
+    }
+
+    private func tile(_ kind: HubWidgetKind) -> some View {
+        Button {
+            withAnimation(Motion.snap) { layoutStore.add(kind) }
+        } label: {
+            HStack(alignment: .top, spacing: Space.m) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: Radius.chip, style: .continuous)
+                        .fill(kind.tint.opacity(0.14))
+                    kind.icon.body(size: 12).foregroundStyle(kind.tint)
+                }
+                .frame(width: 26, height: 26)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(kind.title).font(Type.callout).fontWeight(.medium)
+                    Text(kind.summary)
+                        .font(Type.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                Icon.plus.body(size: 9).foregroundStyle(kind.tint)
+            }
+            .padding(Space.m)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                .fill(Color.primary.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                .strokeBorder(Palette.cardStroke, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

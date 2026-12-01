@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import Foundation
 
 /// 阅读器分流自测（`--feed-selftest`）。
@@ -153,6 +154,34 @@ enum FeedPlanSelfTest {
               FeedDownloader.folderName(title: "a/b:c?d*", platform: .douyin))
         check("空标题有兜底",
               FeedDownloader.folderName(title: "   ", platform: .bilibili) == "B站-未命名作品")
+
+        // 合并顺序必须确定：列表刷新后条目不能「跳位」，否则点 A 会打开 B
+        let once = FeedsStore.merged(existing: existing, fetched: fetched, sourceId: "A").map(\.id)
+        let twice = FeedsStore.merged(existing: existing, fetched: fetched, sourceId: "A").map(\.id)
+        check("合并顺序确定（两次结果一致）", once == twice, once.joined(separator: ","))
+        check("新抓到的排在前面且保序", Array(once.prefix(2)) == ["1", "4"], once.joined(separator: ","))
+        check("排序键可比较（同一时间也能定序）",
+              FeedsStore.order(makeItem("b", title: "晚"), makeItem("a", title: "早"))
+              != FeedsStore.order(makeItem("a", title: "早"), makeItem("b", title: "晚")))
+
+        // 封面：有过界缩放与完整性校验，避免把错误图缓存成「花屏」
+        check("过短响应被判定为不完整",
+              FeedCache.looksComplete(Data(repeating: 0, count: 100), response: nil) == false)
+        let big = NSImage(size: NSSize(width: 2000, height: 1000))
+        big.lockFocus()
+        NSColor.systemBlue.setFill()
+        NSRect(x: 0, y: 0, width: 2000, height: 1000).fill()
+        big.unlockFocus()
+        if let jpeg = FeedCache.encodeJPEG(big),
+           let back = NSImage(data: jpeg) {
+            var rect = CGRect(origin: .zero, size: back.size)
+            let cg = back.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+            let w = Int(cg?.width ?? 0), h = Int(cg?.height ?? 0)
+            check("封面缩到最长边 1080", w == 1080 && h == 540, "\(w)x\(h)")
+            check("封面重新编码后体积可控", jpeg.count < 300 * 1024, "\(jpeg.count / 1024) KB")
+        } else {
+            check("封面缩到最长边 1080", false, "编码失败")
+        }
 
         // 实况片段下载链路（可选，需要真实直链）
         if let raw = ProcessInfo.processInfo.environment["WB_LIVE_URL"], let url = URL(string: raw) {

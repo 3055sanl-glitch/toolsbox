@@ -320,14 +320,10 @@ struct ContactsListView: View {
                     ForEach(store.aiProfiles) { p in
                         aiRow(p)
                             .onHover { hoveredId = $0 ? p.convId : (hoveredId == p.convId ? nil : hoveredId) }
-                            // 单击开设置、双击进聊天：用 exclusively 让双击优先，
-                            // 单击在系统判定「不是双击」之后才触发，不会误开设置面板。
-                            .gesture(
-                                TapGesture(count: 2).onEnded { openAIChat(p) }
-                                    .exclusively(before: TapGesture(count: 1).onEnded {
-                                        store.beginAIEdit(p.id)
-                                    })
-                            )
+                            // 只保留单击进设置。双击进聊天已取消：双击与单击共存的判定窗口
+                            // 会让「想改设置却误开聊天」，而且重命名/选中都容易被它吃掉。
+                            // 要进聊天走右键菜单或上面的会话列表。
+                            .onTapGesture { store.beginAIEdit(p.id) }
                             .contextMenu {
                                 Button("打开聊天") { openAIChat(p) }
                                 Button("AI 设置") { store.beginAIEdit(p.id) }
@@ -399,7 +395,7 @@ struct ContactsListView: View {
                 ProgressView().controlSize(.mini)
             } else if hot {
                 HStack(spacing: 6) {
-                    Text("单击设置 · 双击聊天")
+                    Text("单击设置 · 右键可进聊天")
                         .font(.system(size: 9))
                         .foregroundStyle(.tertiary)
                     Icon.chevron.body(size: 11).foregroundStyle(.quaternary)

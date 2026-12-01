@@ -252,11 +252,41 @@ final class Store: ObservableObject {
         conversations = data.conversations
     }
 
+    /// 拉取某个会话的消息。
+    ///
+    /// 存储策略（与服务端 `messages(conversation_id, seq)` 联合索引配套）：
+    /// - **增量拉取**：已加载过就只问 `after_seq = 本地最大 seq`，不再每次整段 300 条重传；
+    /// - **按 id 去重**：转发/重连可能重复投递，同 id 只保留一条；
+    /// - **内存有界**：每个会话最多留最近 400 条，会话数超过 12 个时淘汰最久没动的，
+    ///   避免长时间挂着把几百 MB 的聊天记录全堆在内存里。
     func loadMessages(_ convId: String) async {
+        let existing = messagesByConv[convId] ?? []
+        let after = existing.last?.seq ?? 0
+        let esc = convId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? convId
         guard let data = try? await api.call(
-            "/api/messages?conversation_id=\(convId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? convId)&after_seq=0&limit=300"
+            "/api/messages?conversation_id=\(esc)&after_seq=\(after)&limit=200"
         ) as MessagesData else { return }
-        messagesByConv[convId] = data.messages
+
+        var merged = existing
+        if !data.messages.isEmpty {
+            var index = Dictionary(uniqueKeysWithValues: merged.map { ($0.id, $0) })
+            for m in data.messages { index[m.id] = m }
+            merged = index.values.sorted { $0.seq < $1.seq }
+        }
+        if merged.count > 400 { merged.removeFirst(merged.count - 400) }
+        messagesByConv[convId] = merged
+        trimMessageCache(keeping: convId)
+    }
+
+    /// 会话内存缓存淘汰：只留最近活跃的 12 个会话。
+    private func trimMessageCache(keeping convId: String) {
+        guard messagesByConv.count > 12 else { return }
+        let victims = messagesByConv
+            .filter { $0.key != convId }
+            .map { ($0.key, $0.value.last?.createdAt ?? "") }
+            .sorted { $0.1 < $1.1 }
+            .prefix(messagesByConv.count - 12)
+        for (key, _) in victims { messagesByConv[key] = nil }
     }
 
     func messages(for convId: String) -> [ChatMessage] {

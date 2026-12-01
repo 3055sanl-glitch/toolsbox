@@ -177,15 +177,15 @@ struct SettingsDetail: View {
                 .padding(.vertical, 4)
                 RowDivider()
                 toggleRow("显示天气",
-                          "会话列表与聊天区左上角显示当前城市和温度。",
+                          "中枢的天气小组件显示当前城市与温度。",
                           $showWeather)
                 RowDivider()
                 toggleRow("显示诗句",
-                          "会话列表标题下方显示本次启动随机抽的一句古诗词。",
+                          "中枢的诗词小组件显示本次启动随机抽的一句古诗词。",
                           $showPoem)
                 RowDivider()
                 toggleRow("显示日期",
-                          "诗句下方显示今天日期，点开可看农历与今日宜忌。",
+                          "中枢的日期小组件显示今天日期，点开可看农历与今日宜忌。",
                           $showDate)
             }
 

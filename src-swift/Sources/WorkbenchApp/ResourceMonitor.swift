@@ -658,7 +658,10 @@ final class GPUSampler {
                 }
             }
         }
-        return best
+        // 部分驱动会把「渲染 + 光栅」相加或按队列计数，读数能飙到 150%、300%。
+        // 利用率语义上最多 100%，超出就是口径问题，直接钳住，别在界面上显示 300%。
+        if let v = best { return min(max(v, 0), 100) }
+        return nil
     }
 
     /// 更细的 GPU 读数：利用率 + 渲染/光栅单元 + 显存占用（键名因机型而异，能拿几个算几个）。
@@ -691,9 +694,9 @@ final class GPUSampler {
             for k in ["In use system memory", "Alloc system memory", "vramUsedBytes"] {
                 if let v = dict[k] as? Int, v > 0 { used = UInt64(v); break }
             }
-            let detail = SystemMonitor.GPUDetail(utilization: util,
-                                                 renderer: number(["Renderer Utilization %"]),
-                                                 tiler: number(["Tiler Utilization %"]),
+            let detail = SystemMonitor.GPUDetail(utilization: min(max(util, 0), 100),
+                                                 renderer: number(["Renderer Utilization %"]).map { min(max($0, 0), 100) },
+                                                 tiler: number(["Tiler Utilization %"]).map { min(max($0, 0), 100) },
                                                  usedMemory: used)
             if detail.utilization >= (result?.utilization ?? -1) { result = detail }
         }
@@ -958,7 +961,7 @@ struct ResourceMonitorPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
-            SectionLabel("本机实时采样 · 每秒一次 · \(monitor.cores) 核 · 全部本机读取，不联网")
+            SectionLabel("整机实时采样 · 每秒一次 · \(monitor.cores) 核 · 百分比统一为整机口径（100% = \(monitor.cores) 个核心全跑满）")
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
                       spacing: 12) {
@@ -976,7 +979,7 @@ struct ResourceMonitorPage: View {
                     icon: .sparkles,
                     tint: monitor.gpu == nil ? .secondary : loadTint((monitor.gpu ?? 0) / 100),
                     percent: (monitor.gpu ?? 0) / 100,
-                    primary: monitor.gpu.map { "\(Int($0))%" } ?? "—",
+                    primary: monitor.gpu.map { "\(Int(min(max($0, 0), 100)))%" } ?? "—",
                     detail: detailGPU,
                     ringText: false
                 )
@@ -1064,6 +1067,7 @@ struct ResourceMonitorPage: View {
         if let la = monitor.loadAverage {
             parts.append(String(format: "负载 %.2f", la.one))
         }
+        // 说明口径：负载是「可运行队列长度」，1.0 ≈ 一个核满负荷，与百分比不同量纲。
         return parts.joined(separator: " · ")
     }
 
@@ -1354,8 +1358,9 @@ struct ResourceMonitorPage: View {
 
     private var processCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: 5) {
                 Text("占用最高").font(.system(size: 11.5, weight: .medium))
+                Text("整机占比").font(.system(size: 9)).foregroundStyle(.tertiary)
                 Spacer()
                 Text("CPU").font(.system(size: 9)).foregroundStyle(.tertiary)
             }
@@ -1365,6 +1370,7 @@ struct ResourceMonitorPage: View {
                     .foregroundStyle(.tertiary)
             } else {
                 ForEach(monitor.topProcesses) { p in
+                    let share = machineShare(p)
                     HStack(spacing: 6) {
                         Text(p.name)
                             .font(.system(size: 10.5))
@@ -1374,11 +1380,13 @@ struct ResourceMonitorPage: View {
                             .font(.system(size: 9, design: .rounded))
                             .foregroundStyle(.tertiary)
                             .monospacedDigit()
-                        Text(String(format: "%.1f%%", p.cpu))
+                        Text(String(format: "%.1f%%", share))
                             .font(.system(size: 10, weight: .medium, design: .rounded))
-                            .foregroundStyle(p.cpu > 40 ? Palette.warn : Color.secondary)
+                            .foregroundStyle(share > 40 ? Palette.warn : Color.secondary)
                             .monospacedDigit()
                             .frame(width: 46, alignment: .trailing)
+                            .help(String(format: "单核口径 %.0f%%（最多 100%% = 占满全部 %d 核）",
+                                         p.cpu, monitor.cores))
                     }
                 }
             }
@@ -1451,7 +1459,18 @@ struct ResourceMonitorPage: View {
     }
 
     private func percentText(_ v: Double) -> String {
-        "\(Int((v * 100).rounded()))%"
+        // 统一口径：0…100%。上游偶发越界（驱动读数、tick 回绕）也不能显示成 137%。
+        "\(Int((min(max(v, 0), 1) * 100).rounded()))%"
+    }
+
+    /// 进程 CPU 的「整机占比」。
+    ///
+    /// libproc 给的是「单核口径」：一个把 8 个核跑满的进程能到 800%，
+    /// 看着像 bug（也确实被当成 bug 反馈过）。除以核心数就是整机占比，
+    /// 语义与 CPU 卡片上的百分比一致，也永远不超过 100%。
+    private func machineShare(_ p: SystemMonitor.ProcInfo) -> Double {
+        let cores = Double(max(monitor.cores, 1))
+        return min(max(p.cpu / cores, 0), 100)
     }
 
     private func byteText(_ v: UInt64) -> String {

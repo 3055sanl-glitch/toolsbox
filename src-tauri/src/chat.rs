@@ -12,6 +12,11 @@ use crate::error::Result;
 use crate::state::AppState;
 
 /// 插入消息并取 seq。幂等：同 id 返回 None（不广播）。
+///
+/// 单语句完成「判重 + 插入 + 取 seq」：
+/// - `INSERT OR IGNORE` 靠 `id UNIQUE` 去重，省掉一次 SELECT；
+/// - `RETURNING seq` 直接拿到自增号，不再 `SELECT MAX(seq)` —— 那条语句要走全表，
+///   而且是「别人刚插入就读」的竞态源（可能读到别人的 seq）。
 #[allow(clippy::too_many_arguments)]
 pub fn insert_and_get_seq(
     state: &AppState,
@@ -25,17 +30,18 @@ pub fn insert_and_get_seq(
     from_device: Option<&str>,
 ) -> Result<Option<i64>> {
     let conn = state.db();
-    let existing: Option<i64> = conn
-        .query_row("SELECT seq FROM messages WHERE id=?1", rusqlite::params![id], |r| r.get(0))
-        .ok();
-    if existing.is_some() { return Ok(None); }
-    conn.execute(
-        "INSERT INTO messages(id,client_id,sender,body,created_at,v,conversation_id,to_device,from_device)
-         VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8)",
+    let attempt = conn.query_row(
+        "INSERT OR IGNORE INTO messages(id,client_id,sender,body,created_at,v,conversation_id,to_device,from_device)
+         VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8)
+         RETURNING seq",
         rusqlite::params![id, client_id, sender, body, created_at, conversation_id, to_device, from_device],
-    )?;
-    let seq: i64 = conn.query_row("SELECT MAX(seq) FROM messages", [], |r| r.get(0))?;
-    Ok(Some(seq))
+        |r| r.get::<_, i64>(0),
+    );
+    match attempt {
+        Ok(seq) => Ok(Some(seq)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None), // 已存在
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// 组装 WS message.new 帧。
@@ -143,40 +149,68 @@ pub async fn relay_message(
     Ok(Json(ApiOk::new(serde_json::json!({ "seq": seq }))))
 }
 
-/// GET /api/messages?conversation_id=&after_seq=&limit=200 —— 按会话补漏拉取。
+/// GET /api/messages?conversation_id=&after_seq=&before_seq=&limit=200
+///
+/// 两个方向都支持：
+/// - `after_seq`：增量补漏（客户端已有历史，只问新的）；
+/// - `before_seq`：向上翻历史（取比它更早的一页，按 seq 倒序取完再翻转）。
+///
+/// 两者都命中 `idx_messages_conv(conversation_id, seq)`，不再走全表 + 过滤。
 pub async fn get_messages(
     State(state): State<AppState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<ApiOk<MessagesData>>> {
     let conv = q.get("conversation_id").cloned().unwrap_or_else(|| CONVERSATION_GROUP.to_string());
     let after_seq: i64 = q.get("after_seq").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let before_seq: Option<i64> = q.get("before_seq").and_then(|s| s.parse().ok());
     let limit: i64 = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(200).min(1000);
     let conn = state.db();
-    let mut stmt = conn.prepare(
-        "SELECT seq,id,client_id,sender,body,created_at,v,conversation_id,to_device,from_device
-         FROM messages WHERE conversation_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
-    )?;
-    let messages: Vec<Message> = stmt
-        .query_map(rusqlite::params![conv, after_seq, limit], |r| Ok(Message {
+
+    fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+        Ok(Message {
             seq: r.get(0)?, id: r.get(1)?, client_id: r.get(2)?, sender: r.get(3)?,
             body: r.get(4)?, created_at: r.get(5)?, v: r.get::<_, i64>(6)? as u32,
             conversation_id: r.get(7)?, to_device: r.get(8)?, from_device: r.get(9)?,
-        }))?
-        .filter_map(|r| match r { Ok(m) => Some(m), Err(e) => { warn!(error=%e, "message row error"); None } })
-        .collect();
+        })
+    }
+    const COLS: &str = "SELECT seq,id,client_id,sender,body,created_at,v,conversation_id,to_device,from_device";
+
+    let messages: Vec<Message> = if let Some(before) = before_seq {        let mut stmt = conn.prepare(&format!(
+            "{COLS} FROM messages WHERE conversation_id=?1 AND seq<?2 AND seq>?3 ORDER BY seq DESC LIMIT ?4"
+        ))?;
+        let mut rows: Vec<Message> = stmt
+            .query_map(rusqlite::params![conv, before, after_seq, limit], row)?
+            .filter_map(|r| match r { Ok(m) => Some(m), Err(e) => { warn!(error=%e, "message row error"); None } })
+            .collect();
+        rows.reverse();   // 倒序取完翻回时间正序
+        rows
+    } else {
+        let mut stmt = conn.prepare(&format!(
+            "{COLS} FROM messages WHERE conversation_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3"
+        ))?;
+        let rows: Vec<Message> = stmt.query_map(rusqlite::params![conv, after_seq, limit], row)?
+            .filter_map(|r| match r { Ok(m) => Some(m), Err(e) => { warn!(error=%e, "message row error"); None } })
+            .collect();
+        rows
+    };
     let last_seq = messages.last().map(|m| m.seq).unwrap_or(after_seq);
     Ok(Json(ApiOk::new(MessagesData { messages, last_seq })))
 }
 
-/// GET /api/conversations —— 会话列表（每会话取最新一条 + 未读数占位）。
+/// GET /api/conversations —— 会话列表（每会话取最新一条）。
+///
+/// 用 `GROUP BY conversation_id` 求 `MAX(seq)` 再回连，SQLite 可以只扫
+/// `(conversation_id, seq)` 索引；老写法是逐行相关子查询，会话一多就是 N 次索引查找。
 pub async fn list_conversations(
     State(state): State<AppState>,
 ) -> Result<Json<ApiOk<protocol::ConversationsData>>> {
     let conn = state.db();
     let mut stmt = conn.prepare(
-        "SELECT conversation_id, body, created_at FROM messages m
-         WHERE seq = (SELECT MAX(seq) FROM messages WHERE conversation_id=m.conversation_id)
-         ORDER BY seq DESC LIMIT 100",
+        "SELECT m.conversation_id, m.body, m.created_at
+         FROM messages m
+         JOIN (SELECT conversation_id, MAX(seq) AS s FROM messages GROUP BY conversation_id) latest
+           ON latest.conversation_id = m.conversation_id AND latest.s = m.seq
+         ORDER BY m.seq DESC LIMIT 100",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
     let mut out: Vec<protocol::Conversation> = Vec::new();

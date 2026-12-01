@@ -261,36 +261,30 @@ private struct AlmanacPopover: View {
 
 // MARK: - 会话列表头部
 
-/// 会话列表头：标题行右侧是天气胶囊，下面一行放诗句与日期（点开看黄历）。
-/// v0.6.18：诗句与日期合并成一行——原来三行挤在 50pt 里，行距比字高还小。
+/// 会话列表头：只留「协作」标题与在线设备数。
+///
+/// v0.6.25：诗词、日期（黄历）、天气三块**全部迁到中枢**的小组件里。
+/// 协作是「聊天的地方」，标题下方的三行装饰挤掉了会话首屏高度，
+/// 也把两个页面的信息来源搞重复了 —— 现在各自只做一件事。
 struct ChatListHeader: View {
     @EnvironmentObject var store: Store
-    @Environment(\.layout) private var layout
-    @AppStorage("ui.showPoem") private var showPoem = true
-    @AppStorage("ui.showDate") private var showDate = true
+
+    private var onlineText: String {
+        let peers = store.otherPeers.count
+        return peers == 0 ? "只看到本机" : "\(peers) 台设备在线"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.xs) {
-            HStack(alignment: .center, spacing: Space.m) {
-                Text("协作").font(Type.heading)
-                Spacer(minLength: Space.xs)
-                WeatherChip()
-            }
-
-            if showPoem || showDate {
-                HStack(alignment: .center, spacing: Space.m) {
-                    if showPoem {
-                        Text(store.poem)
-                            .font(Type.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    Spacer(minLength: Space.xs)
-                    if showDate {
-                        TodayBadge().layoutPriority(1)
-                    }
-                }
+        HStack(alignment: .center, spacing: Space.m) {
+            Text("协作").font(Type.heading)
+            Spacer(minLength: Space.xs)
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(store.otherPeers.isEmpty ? Color.secondary.opacity(0.4) : Palette.online)
+                    .frame(width: 5, height: 5)
+                Text(onlineText)
+                    .font(Type.caption)
+                    .foregroundStyle(.tertiary)
             }
         }
         .padding(.horizontal, Space.l)

@@ -477,19 +477,25 @@ final class FeedsStore: ObservableObject {
         ensureCoolapkEditor()
         pruneOrphanItems()
         refreshCacheStats()
+        // 历史封面是未压缩 TIFF（一张 1.6–5 MB），后台分小批转 JPEG；
+        // 不清空、不阻塞首帧，几轮之后自然瘦下来。
+        Task.detached(priority: .background) {
+            FeedCache.shared.compactLegacyCovers()
+        }
     }
 
     // MARK: 缓存
 
     private func loadCache() {
         if let hit = FeedCache.shared.loadItems() {
-            items = FeedCache.normalized(hit.items)
+            // 读盘也过一遍稳定排序：老缓存里的顺序曾经是字典序，重启后与刷新后不一致。
+            items = FeedCache.normalized(hit.items).sorted(by: Self.order)
             lastRefresh = hit.savedAt
         } else if FeedCache.shared.lastLoadCorrupted {
             cacheError = "本地缓存文件损坏，已忽略；刷新一次会重建"
         } else if let legacy = DiskCache.shared.load(Self.legacyCacheKey, as: [FeedItem].self) {
             // v0.6.2 及以前把作品放在通用 DiskCache 里，搬到订阅自己的目录后删掉旧文件。
-            items = FeedCache.normalized(legacy.value)
+            items = FeedCache.normalized(legacy.value).sorted(by: Self.order)
             lastRefresh = legacy.savedAt
             FeedCache.shared.saveItems(legacy.value, at: legacy.savedAt)
             DiskCache.shared.remove(Self.legacyCacheKey)
@@ -1115,16 +1121,28 @@ final class FeedsStore: ObservableObject {
             }
         }
 
-        items.sort { $0.publishedAt > $1.publishedAt }
+        items.sort(by: Self.order)
         lastRefresh = Date()
         FeedCache.shared.saveItems(items, at: lastRefresh ?? Date())
+        maintainCoverCache()
         cacheError = ""
         recomputeNewCount()
         refreshCacheStats()
     }
 
+    /// 作品的**全局稳定顺序**：时间倒序，同时间用 id 兜底。
+    ///
+    /// 以前这里只按 `publishedAt` 排，且合并结果来自 `Dictionary.values`（顺序随机），
+    /// 于是每次刷新后同一批作品的相对位置都可能变 —— 用户正好在刷新落地的瞬间点卡片，
+    /// 手点的是 A、打开的却是 B（甚至只是画面「跳」了一下）。
+    /// 加上 id 兜底后：同一份数据无论合并多少次，顺序都完全一致。
+    nonisolated static func order(_ a: FeedItem, _ b: FeedItem) -> Bool {
+        if a.publishedAt != b.publishedAt { return a.publishedAt > b.publishedAt }
+        return a.id > b.id
+    }
+
     /// 增量合并：按 id 去重，新条目覆盖同 id 的旧字段，**不删除**已有条目。
-    /// 用字典一次成型（O(n+m)），避免对数组反复 `contains` 退化成 O(n·m)。
+    /// 顺序固定为「这次抓到的新顺序 + 旧的剩余顺序」，不再经过字典乱序。
     private func merge(_ raw: [FeedItem], for sourceId: String) {
         guard !raw.isEmpty else { return }
         let fetched = FeedCache.normalized(raw)
@@ -1132,14 +1150,43 @@ final class FeedsStore: ObservableObject {
         items = others + Self.merged(existing: items, fetched: fetched, sourceId: sourceId)
     }
 
-    /// 纯函数版本（自测直接调）：同 id 用新数据、其余保留。
+    /// 纯函数版本（自测直接调）：同 id 用新数据、其余保留，顺序确定。
     nonisolated static func merged(existing: [FeedItem],
                                    fetched: [FeedItem],
                                    sourceId: String) -> [FeedItem] {
-        var byId = [String: FeedItem](minimumCapacity: existing.count + fetched.count)
-        for old in existing where old.sourceId == sourceId { byId[old.id] = old }
-        for new in fetched { byId[new.id] = new }
-        return Array(byId.values)
+        var out: [FeedItem] = []
+        out.reserveCapacity(existing.count + fetched.count)
+        var seen = Set<String>(minimumCapacity: existing.count + fetched.count)
+        for new in fetched where seen.insert(new.id).inserted { out.append(new) }
+        for old in existing where old.sourceId == sourceId && seen.insert(old.id).inserted {
+            out.append(old)
+        }
+        return out
+    }
+
+    /// 封面缓存维护：删掉没有作品引用的图，再按预算裁旧图。
+    /// 文件操作放后台，别挡主线程。
+    private func maintainCoverCache() {
+        let keys = Self.coverKeys(in: items)
+        Task.detached(priority: .background) {
+            FeedCache.shared.pruneCovers(referenced: keys)
+        }
+    }
+
+    /// 作品清单里所有可能出现在界面上的图片地址 → 缓存文件名（SHA256 十六进制）。
+    nonisolated static func coverKeys(in items: [FeedItem]) -> Set<String> {
+        var urls: [String] = []
+        urls.reserveCapacity(items.count * 2)
+        for item in items {
+            if let c = item.cover { urls.append(c) }
+            urls.append(contentsOf: item.gallery)
+            urls.append(contentsOf: item.live.compactMap { $0 })
+            if let a = item.authorAvatar { urls.append(a) }
+        }
+        return Set(urls.compactMap { text -> String? in
+            guard let url = FeedURL.url(text) else { return nil }
+            return FeedCache.coverKey(for: url)
+        })
     }
 
     /// 作者资料回写：昵称 / 头像 / 粉丝变了就更新并持久化。

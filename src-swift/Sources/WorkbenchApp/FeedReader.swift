@@ -40,6 +40,9 @@ final class FeedReaderModel: ObservableObject {
     }
 
     func resolve(_ item: FeedItem) async {
+        // 换作品时先把上一条的解析结果清掉：否则复用到旧 plan 就会播上一条。
+        plan = nil
+        note = ""
         loading = true
         defer { loading = false }
 
@@ -214,6 +217,8 @@ struct FeedReaderOverlay: View {
                     .onTapGesture(perform: onClose)
 
                 FeedReaderSheet(item: item, box: box, onClose: onClose)
+                    // 每条内容一份独立状态（尺寸、翻页、实况播放），换作品即重建。
+                    .id(item.id)
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
@@ -361,7 +366,10 @@ struct FeedReaderSheet: View {
         // 比例一到，卡片平滑过渡到「正好装下这条内容」的尺寸。
         .animation(Motion.smooth, value: layout.card.width)
         .animation(Motion.smooth, value: layout.card.height)
-        .task { await model.resolve(item) }
+        // 以作品 id 为触发键：换一条内容必须重新解析。
+        // 以前是无 id 的 `.task`，浮层没被移除时（连着从别处打开另一条）会沿用上一条的 plan，
+        // 结果「点的是 A、放的是 B」。
+        .task(id: item.id) { await model.resolve(item) }
         .onDisappear { FullScreenPlayer.shared.close() }
     }
 
