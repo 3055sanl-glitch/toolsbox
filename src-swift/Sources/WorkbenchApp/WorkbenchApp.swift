@@ -249,6 +249,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // 开发/验收用：--douyin-test=<sec_uid 或链接> 只跑一次抖音作者解析，打印作品条数与首条。
+        // 加 `--douyin-trace` 会逐轮打印分页状态，排查「抓到一半就停」用。
+        if LaunchConfig.value("douyin-trace") != nil { DouyinWeb.trace = true }
         if let raw = LaunchConfig.value("douyin-test") {
             Task { @MainActor in
                 do {
@@ -352,6 +354,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // 开发/诊断用：--douyin-probe=<sec_uid> 在页面内试接口的三种变体，确认抓取上限。
+        if let raw = LaunchConfig.value("douyin-probe") {
+            Task { @MainActor in
+                let sec = await DouyinWeb.shared.resolveSecUID(from: raw) ?? raw
+                let json = await DouyinWeb.shared.probeDesktop(secUID: sec)
+                try? json.write(toFile: "/tmp/wb_douyin_probe.json", atomically: true, encoding: .utf8)
+                NSLog("WORKBENCH_DOUYIN_PROBE bytes=\(json.count) path=/tmp/wb_douyin_probe.json")
+            }
+        }
+
         // 开发/诊断用：--douyin-dump=<sec_uid 或链接> 把页面拦到的原始响应写盘，排查字段变化。
         if let raw = LaunchConfig.value("douyin-dump") {
             Task { @MainActor in
@@ -398,9 +410,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSLog("WORKBENCH_DOUYIN sec=\(sec)")
                 do {
                     let snap = try await DouyinWeb.shared.snapshot(secUID: sec)
-                    NSLog("WORKBENCH_DOUYIN ok name=\(snap.name) fans=\(snap.fans ?? -1) "
-                          + "n=\(snap.posts.count) play=\(snap.posts.first?.playURL?.isEmpty == false) "
-                          + "first=\(snap.posts.first?.desc ?? "-")")
+                NSLog("WORKBENCH_DOUYIN ok name=\(snap.name) fans=\(snap.fans ?? -1) "
+                      + "n=\(snap.posts.count) total=\(snap.totalPosts) "
+                      + "play=\(snap.posts.first?.playURL?.isEmpty == false) "
+                      + "first=\(snap.posts.first?.desc ?? "-")")
                 } catch {
                     NSLog("WORKBENCH_DOUYIN fail \(error)")
                 }

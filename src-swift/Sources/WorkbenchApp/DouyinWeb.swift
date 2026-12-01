@@ -20,6 +20,10 @@ import WebKit
 final class DouyinWeb: NSObject {
     static let shared = DouyinWeb()
 
+    /// 诊断开关：`--douyin-trace` 打开后，每轮抓取都打一行状态（条目数 / has_more / 主页总数 / 翻页数）。
+    /// 正常使用保持关闭，避免刷日志。
+    static var trace = false
+
     struct Post {
         let id: String
         let desc: String
@@ -45,6 +49,8 @@ final class DouyinWeb: NSObject {
         var avatar: String?
         var fans: Int?
         var bio: String?
+        /// 主页标注的作品总数；页面没给就是 0。
+        var totalPosts: Int = 0
         var posts: [Post]
     }
 
@@ -68,6 +74,15 @@ final class DouyinWeb: NSObject {
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 "
         + "(KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
 
+    /// 桌面版 UA。
+    ///
+    /// 移动 UA 会把 `www.douyin.com/user/...` 重定向到 `m.douyin.com` 的 reflow 页，
+    /// 而那个接口对未登录/低信任会话只回 15 条、`has_more=0` —— 怎么滚都不会再涨。
+    /// 想要完整作品列表必须冒充桌面浏览器，让页面走 `/aweme/v1/web/aweme/post/`（支持 max_cursor 分页）。
+    static let desktopUA =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
     /// 页面注入：录下自己的作品接口响应，避免我们自己去拼签名。
     private static let hook = """
     (function(){
@@ -78,7 +93,8 @@ final class DouyinWeb: NSObject {
         try {
           var s = String(u || '');
           if ((s.indexOf('/aweme/') >= 0 || s.indexOf('/api/') >= 0) && window.__wbAll.length < 80) {
-            window.__wbAll.push(s.slice(0, 220));
+            // 存完整地址：分页探针要拿它当模板换 max_cursor，截断过就拼不回去了。
+            window.__wbAll.push(s);
           }
         } catch (e) {}
       }
@@ -87,7 +103,9 @@ final class DouyinWeb: NSObject {
           var s = String(u);
           if (s.indexOf('/aweme/post') >= 0 || s.indexOf('/aweme/detail') >= 0
               || s.indexOf('aweme_list') >= 0 || s.indexOf('aweme_detail') >= 0) {
-            if (window.__wbCatch.length < 8) window.__wbCatch.push({ url: s, body: t });
+            // 分页响应要全留下：原来只存 8 个，作者作品一多，后面的页直接被丢掉，
+            // 表现就是「滚动明明在动，条目数却卡住不涨」。
+            if (window.__wbCatch.length < 80) window.__wbCatch.push({ url: s, body: t });
           }
         } catch (e) {}
       }
@@ -111,6 +129,50 @@ final class DouyinWeb: NSObject {
         };
       }
     })();
+    """
+
+    /// 桌面版：页面没有 `_ROUTER_DATA`，作者资料优先从作品自带的 `author` 取，
+    /// 取不到再从页面文本里刮「作品 / 粉丝」（桌面接口有时把 author 裁成空壳）。
+    private static let extractDesktop = """
+    (function(){
+      var c = window.__wbCatch || [];
+      var out = { name: '', avatar: '', fans: -1, bio: '', posts: [], more: -1, total: -1, dbg: c.length, u: '' };
+      var a = firstAuthor(c);
+      if (a) {
+        out.name = a.nickname || '';
+        out.bio = a.signature || '';
+        if (typeof a.follower_count === 'number' && a.follower_count >= 0) out.fans = a.follower_count;
+        if (typeof a.aweme_count === 'number' && a.aweme_count >= 0) out.total = a.aweme_count;
+        var av = (a.avatar_thumb && a.avatar_thumb.url_list) || [];
+        if (av.length) out.avatar = av[0];
+      }
+      var txt = (document.body && document.body.innerText) || '';
+      // 「20 作品」「粉丝 1.2万」这类写法都吃；数字在关键词前后都行。
+      function numOf(kw) {
+        var re1 = new RegExp('([\\\\d.]+)\\\\s*万?\\\\s*' + kw);
+        var re2 = new RegExp(kw + '\\\\s*([\\\\d.]+)\\\\s*万?');
+        var m = txt.match(re1) || txt.match(re2);
+        if (!m) return -1;
+        var v = parseFloat(m[1]);
+        if (v !== v) return -1;
+        if (m[0].indexOf('万') >= 0) v = v * 10000;
+        return Math.round(v);
+      }
+      if (out.total < 0) { out.total = numOf('作品'); }
+      if (!out.name) {
+        try {
+          var el = document.querySelector('[data-e2e="user-title"], h1');
+          if (el) out.name = (el.textContent || '').trim();
+        } catch (e) {}
+      }
+      out.posts = parsePosts(c);
+      try { out.more = moreLeft(c); } catch (e) {}
+      // 页面文本里「作品」二字可能出现在别处，刮出来的数只当参考：
+      // 小于已抓到条数就一定是错的（会让我们误判「已经抓全」而提前收工），直接作废。
+      // 粉丝数同理，宁可留空也不写错 —— 上面 author 里拿到的才算数。
+      if (out.total > 0 && out.total < out.posts.length) { out.total = -1; }
+      return JSON.stringify(out);
+    })()
     """
 
     /// 作品列表的解析逻辑（两条通道共用）：把 aweme_list 压成精简结构。
@@ -201,25 +263,75 @@ final class DouyinWeb: NSObject {
         }
         return -1;
       }
+      // 桌面版页面没有 `_ROUTER_DATA`，但每条作品里都带 `author`，
+      // 昵称 / 粉丝数 / 作品总数全在里面，比去 DOM 里刮标题可靠得多。
+      function firstAuthor(c){
+        for (var i = 0; i < c.length; i++) {
+          try {
+            var j = JSON.parse(c[i].body);
+            var l = j.aweme_list || [];
+            if (l.length && l[0] && l[0].author) { return l[0].author; }
+          } catch (e) {}
+        }
+        return null;
+      }
     """
 
-    /// 往下翻一屏，触发分享页自己的「加载更多」。返回是否还需要继续翻。
+    /// 往下翻一屏，触发分享页自己的「加载更多」。
+    ///
+    /// 这里踩过两个坑，都是「看起来滚了、其实没滚」：
+    /// 1. 分享页的滚动容器不是 `window`，而是页面里某个 `overflow:auto` 的 div。
+    ///    只对 `window.scrollTo` 等于什么都没做，分页永远不会被触发。
+    /// 2. 分页靠 `IntersectionObserver` / `scroll` 监听，光改 `scrollTop` 不会产生
+    ///    事件；必须自己派发 `scroll`，并且给底部塞一个哨兵滚进视口兜底。
+    ///
+    /// 所以这里：先找出所有「内容比视口高」的元素，逐个滚到底并派发事件，
+    /// 最后用哨兵 + `scrollIntoView` 保证至少有一条真实路径能唤醒加载。
     private static let loadMore = """
     (function(){
       try {
-        window.scrollTo(0, document.body.scrollHeight);
-        var ev = document.createEvent('Event');
-        ev.initEvent('scroll', true, true);
-        (window.__wbScrollHost || window).dispatchEvent(ev);
-      } catch (e) {}
-      return 1;
+        var scrolled = 0;
+        var nodes = document.querySelectorAll('div, main, section, ul');
+        for (var i = 0; i < nodes.length; i++) {
+          var el = nodes[i];
+          try {
+            if (el.scrollHeight - el.clientHeight > 150 && el.clientHeight > 150) {
+              el.scrollTop = el.scrollHeight;
+              scrolled++;
+            }
+          } catch (e) {}
+        }
+        try { window.scrollTo(0, document.body.scrollHeight); } catch (e) {}
+        try {
+          var se = document.scrollingElement || document.documentElement;
+          if (se) se.scrollTop = se.scrollHeight;
+        } catch (e) {}
+
+        ['scroll', 'wheel'].forEach(function(name){
+          try {
+            var ev = new Event(name, { bubbles: true });
+            (document.body || document.documentElement).dispatchEvent(ev);
+            window.dispatchEvent(ev);
+          } catch (e) {}
+        });
+
+        // 哨兵：跟着列表底部一起被观察，滚进来就会触发加载。
+        var old = document.getElementById('__wbSentinel');
+        if (old) old.remove();
+        var s = document.createElement('div');
+        s.id = '__wbSentinel';
+        s.style.cssText = 'height:2px;width:2px;opacity:0;';
+        (document.body || document.documentElement).appendChild(s);
+        try { s.scrollIntoView({ block: 'end' }); } catch (e) {}
+        return scrolled + 1;
+      } catch (e) { return 0; }
     })()
     """
 
     /// 移动分享版：资料走 `_ROUTER_DATA`，作品同样走拦到的 XHR。
     private static let extractMobile = """
     (function(){
-      var out = { name: '', avatar: '', fans: -1, bio: '', posts: [], dbg: 0, u: '' };
+      var out = { name: '', avatar: '', fans: -1, bio: '', posts: [], more: -1, total: -1, dbg: 0, u: '' };
       try {
         var rd = window._ROUTER_DATA || {};
         var page = (rd.loaderData || {})['user_(id)/page'] || {};
@@ -230,6 +342,8 @@ final class DouyinWeb: NSObject {
           var fc = u.follower_count;
           if (typeof fc !== 'number' || fc < 0) fc = u.mplatform_followers_count;
           if (typeof fc === 'number' && fc >= 0) out.fans = fc;
+          var ac = u.aweme_count;
+          if (typeof ac === 'number' && ac >= 0) out.total = ac;
           var av = (u.avatar_thumb && u.avatar_thumb.url_list) || [];
           if (av.length) out.avatar = av[0];
         }
@@ -244,6 +358,7 @@ final class DouyinWeb: NSObject {
       out.dbg = c.length;
       if (c.length && c[0] && c[0].url) out.u = String(c[0].url).slice(0, 90);
       out.posts = parsePosts(c);
+      try { out.more = moreLeft(c); } catch (e) {}
       return JSON.stringify(out);
     })()
     """
@@ -275,6 +390,14 @@ final class DouyinWeb: NSObject {
     private var webView: WKWebView?
     private var host: NSWindow?
     private var usingLoginStore = false
+
+    /// 桌面通道的独立 WebView（桌面 UA + 1280×900）。
+    ///
+    /// 为什么不和 `webView` 共用一个：视口和 UA 是页面的分流依据，430×932 的移动视口
+    /// 一定会被重定向到移动版。两套并存，谁抓到多就用谁的结果。
+    private var desktopView: WKWebView?
+    private var desktopHost: NSWindow?
+    private var desktopUsingLoginStore = false
     /// 人工验证窗口（撞上验证码时才会出现）。
     private var verifyWindow: NSWindow?
     private var verifyTask: Task<Void, Never>?
@@ -322,6 +445,110 @@ final class DouyinWeb: NSObject {
     }
 
     // MARK: 诊断
+
+    /// 探针：在移动分享页里，用页面自己发过的作品接口地址做三种变体，回答
+    /// 「是接口只给 15 条，还是我们没翻页」。
+    ///
+    /// 1. 原样重放（验证签名可复用、接口是否幂等）
+    /// 2. 把 `count` 调大（看是不是条数参数在卡）
+    /// 3. 加 `max_cursor=15`（看分页游标是否有效）
+    ///
+    /// 必须在**页面内**发：签名由抖音 `webmssdk` 挂在 XHR/fetch 上现算，
+    /// Swift 侧拼 URL 一定缺签名。
+    func probePaging(secUID: String) async -> String {
+        let view = ensureWebView()
+        view.load(URLRequest(url: URL(string: "https://www.iesdouyin.com/share/user/\(secUID)?from_ssr=1")!))
+        try? await Task.sleep(nanoseconds: 15_000_000_000)
+
+        let js = """
+        var all = (window.__wbAll || []);
+        var base = null;
+        for (var i = 0; i < all.length; i++) {
+          if (all[i].indexOf('/aweme/post') >= 0) { base = all[i]; break; }
+        }
+        if (!base) { return JSON.stringify({ err: 'no base url', all: all }); }
+
+        function summarize(txt) {
+          try {
+            var j = JSON.parse(txt);
+            var list = j.aweme_list || [];
+            return { n: list.length, more: j.has_more, cursor: j.max_cursor,
+                     status: j.status_code, msg: j.status_msg };
+          } catch (e) { return { parse: 'fail', head: String(txt).slice(0, 140) }; }
+        }
+
+        var out = { base: base, tries: [] };
+
+        var t1 = await (await fetch(base, { credentials: 'include' })).text();
+        out.tries.push({ name: '原样重放', ...summarize(t1) });
+
+        var u2 = base.replace(/([?&])count=\\d+/, '$1count=50');
+        if (u2 === base) { u2 = base + '&count=50'; }
+        out.tries.push({ name: 'count=50', ...summarize(await (await fetch(u2, { credentials: 'include' })).text()) });
+
+        // 服务端回的 max_cursor 是个毫秒时间戳，不是 offset；真正的翻页游标应该是它。
+        var serverCursor = null;
+        try { serverCursor = JSON.parse(t1).max_cursor; } catch (e) {}
+        if (serverCursor) {
+          var u3 = base.replace(/([?&])max_cursor=\\d+/, '$1max_cursor=' + serverCursor);
+          if (u3 === base) { u3 = base + '&max_cursor=' + serverCursor; }
+          out.tries.push({ name: 'max_cursor=' + serverCursor,
+                           ...summarize(await (await fetch(u3, { credentials: 'include' })).text()) });
+        }
+
+        // 再试一次「末条时间戳 - 1」，防止时间戳边界把最后一屏截掉。
+        var lastTs = null;
+        try {
+          var jj = JSON.parse(t1);
+          var ls = jj.aweme_list || [];
+          if (ls.length) { lastTs = (ls[ls.length - 1].create_time || 0) * 1000 - 1; }
+        } catch (e) {}
+        if (lastTs) {
+          var u4 = base.replace(/([?&])max_cursor=\\d+/, '$1max_cursor=' + lastTs);
+          if (u4 === base) { u4 = base + '&max_cursor=' + lastTs; }
+          out.tries.push({ name: 'max_cursor=末条时间戳',
+                           ...summarize(await (await fetch(u4, { credentials: 'include' })).text()) });
+        }
+
+        return JSON.stringify(out);
+        """
+        return await view.callAsyncJavaScriptString(js) ?? "{}"
+    }
+
+    /// 探针：用**桌面 UA + 桌面视口**加载作者主页，看能不能拿到支持分页的
+    /// `/aweme/v1/web/aweme/post/`，以及滚动能翻出多少。
+    ///
+    /// 移动版那条路（`iesdouyin.com/share/user`）实测只回 15 条且 `has_more=0`，
+    /// 换 UA 是唯一还剩下的入口，所以先把它单独立项验一遍。
+    func probeDesktop(secUID: String) async -> String {
+        var out: [String: String] = [:]
+        for (tag, url) in [("share", "https://www.iesdouyin.com/share/user/\(secUID)?from_ssr=1"),
+                           ("mobile", "https://m.douyin.com/share/user/\(secUID)"),
+                           ("desktop", "https://www.douyin.com/user/\(secUID)")] {
+            let cfg = WKWebViewConfiguration()
+            cfg.websiteDataStore = LoginStore.shared.dataStore(for: .douyin)
+            cfg.userContentController.addUserScript(
+                WKUserScript(source: Self.hook + ";\n" + Self.postsParser,
+                             injectionTime: .atDocumentStart, forMainFrameOnly: false)
+            )
+            let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 900), configuration: cfg)
+            wv.customUserAgent = Self.desktopUA
+            let win = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: 1280, height: 900),
+                               styleMask: [.borderless], backing: .buffered, defer: false)
+            win.contentView = wv
+            win.isReleasedWhenClosed = false
+            win.orderBack(nil)
+            wv.load(URLRequest(url: URL(string: url)!))
+            try? await Task.sleep(nanoseconds: 14_000_000_000)
+            let state = await wv.evaluateJavaScriptAsync(
+                "JSON.stringify({title:document.title||'', n:parsePosts(window.__wbCatch||[]).length,"
+                + " more:moreLeft(window.__wbCatch||[]), all:(window.__wbAll||[]).length})"
+            ) ?? "{}"
+            out[tag] = state
+            win.orderOut(nil)
+        }
+        return "{" + out.map { "\"\($0.key)\":" + $0.value }.joined(separator: ",") + "}"
+    }
 
     /// 诊断用：把页面拦到的原始响应吐出来，看看抖音现在返回什么结构。
     /// 只有 `--douyin-dump` 会调用，正常抓取不走这里。
@@ -426,27 +653,59 @@ final class DouyinWeb: NSObject {
     // MARK: 内部
 
     /// 抓一位作者的作品（外部入口）。
+    ///
+    /// 两条通道，先桌面后移动：
+    /// - **桌面**（`www.douyin.com/user/…` + 桌面 UA）：走 `/aweme/v1/web/aweme/post/`，
+    ///   支持分页，能抓到主页全部作品；
+    /// - **移动**（`iesdouyin.com/share/user/…` + iPhone UA）：reflow 接口，
+    ///   **硬上限 15 条**（实测 `count=50`、`max_cursor` 各种取值都只回 15 条、`has_more=0`），
+    ///   只在桌面通道被风控（验证码中间页）时兜底。
     func load(secUID: String) async throws -> Snapshot {
+        var desk: Snapshot?
+        do { desk = try await runDesktop(secUID: secUID, deadline: 45) } catch { desk = nil }
+
+        // 桌面通道一次能给到 15 条以上（至少一屏 20），就没必要再去跑配额更小的移动通道。
+        if let d = desk, d.posts.count >= 15 { return d }
+        if let d = desk, d.totalPosts > 0, d.posts.count >= d.totalPosts { return d }
+
         do {
-            return try await run(secUID: secUID, deadline: 40)
+            let mobile = try await run(secUID: secUID, deadline: 70)
+            if let d = desk, d.posts.count >= mobile.posts.count { return d }
+            return mobile
         } catch {
-            // 冷启动第一次没跑完（JS 挑战 + XHR），重载一次再试。
-            return try await run(secUID: secUID, deadline: 30)
+            if let d = desk, !d.posts.isEmpty { return d }
+            throw error
         }
     }
 
+    /// 桌面通道：桌面 UA + 1280×900 视口加载作者主页。
+    private func runDesktop(secUID: String, deadline: TimeInterval) async throws -> Snapshot {
+        let view = ensureDesktopView()
+        let url = URL(string: "https://www.douyin.com/user/\(secUID)")!
+        view.evaluateJavaScript("window.__wbCatch = [];") { _, _ in }
+        view.load(URLRequest(url: url))
+        return try await collect(view: view, extract: Self.extractDesktop, deadline: deadline, tag: "desktop")
+    }
+
+    /// 移动通道：iPhone UA 加载分享页。
     private func run(secUID: String, deadline: TimeInterval) async throws -> Snapshot {
         let view = ensureWebView()
         let url = URL(string: "https://www.iesdouyin.com/share/user/\(secUID)?from_ssr=1")!
         view.evaluateJavaScript("window.__wbCatch = [];") { _, _ in }
         view.load(URLRequest(url: url))
+        return try await collect(view: view, extract: Self.extractMobile, deadline: deadline, tag: "mobile")
+    }
 
+    /// 两条通道共用的轮询：等待页面积累响应 → 解析 → 判断要不要继续滚。
+    private func collect(view: WKWebView, extract: String, deadline: TimeInterval, tag: String) async throws -> Snapshot {
         let end = Date().addingTimeInterval(deadline)
         var best: Snapshot?
         var sawCaptcha = false
         var lastCount = 0
         var stagnant = 0
         var pages = 0
+        /// 翻页硬上限：40 屏 × 20 条 = 800 条，够覆盖绝大多数作者。
+        let pageCap = 40
         while Date() < end {
             try? await Task.sleep(nanoseconds: 700_000_000)
             if let title = await view.evaluateJavaScriptAsync("document.title || ''"),
@@ -455,7 +714,7 @@ final class DouyinWeb: NSObject {
                 sawCaptcha = true
                 break
             }
-            guard let json = await view.evaluateJavaScriptAsync(Self.extractMobile),
+            guard let json = await view.evaluateJavaScriptAsync(extract),
                   let data = json.data(using: .utf8),
                   let raw = try? JSONDecoder().decode(Raw.self, from: data) else { continue }
 
@@ -463,6 +722,7 @@ final class DouyinWeb: NSObject {
                                 avatar: raw.avatar.isEmpty ? nil : raw.avatar,
                                 fans: raw.fans >= 0 ? raw.fans : nil,
                                 bio: raw.bio.isEmpty ? nil : raw.bio,
+                                totalPosts: (raw.total ?? -1) > 0 ? (raw.total ?? 0) : 0,
                                 posts: raw.posts.compactMap { p in
                                     guard !p.id.isEmpty else { return nil }
                                     return Post(id: p.id,
@@ -482,16 +742,33 @@ final class DouyinWeb: NSObject {
                 if snap.posts.count > lastCount {
                     lastCount = snap.posts.count
                     stagnant = 0
+                    // 换新的 best 时要把最新的 totalPosts 一起带上。
                     best = snap
                 } else {
                     stagnant += 1
                 }
-                // 分享页一次只回 20 条，往下翻触发它自己的分页请求；
-                // 连续几次不增长（或翻够 6 屏）就认为到底了，别把时间耗在空转上。
-                if stagnant >= 3 || pages >= 6 { return best ?? snap }
+                if DouyinWeb.trace, pages < 40 {
+                    NSLog("WB_DY_TRACE[\(tag)] n=\(snap.posts.count) more=\(raw.more ?? -9) "
+                          + "total=\(snap.totalPosts) catch=\(raw.dbg) pages=\(pages) stagnant=\(stagnant)")
+                }
+
+                // 1) 主页自己报了总数，抓够就收工 —— 这是最准的终止条件。
+                if snap.totalPosts > 0, snap.posts.count >= snap.totalPosts {
+                    return snap
+                }
+                // 2) 接口明确说没有下一页了。
+                if let more = raw.more, more == 0 {
+                    return best ?? snap
+                }
+                // 3) 还没抓够（或不知道总数）时多给几次机会：滚动到分页请求回来
+                //    有 1~2 秒延迟，原来「连续 3 次不涨就停」经常在延迟窗口里误判。
+                let giveUp = (snap.totalPosts > 0 && snap.posts.count < snap.totalPosts) ? 10 : 5
+                if stagnant >= giveUp || pages >= pageCap {
+                    return best ?? snap
+                }
                 pages += 1
                 _ = await view.evaluateJavaScriptAsync(Self.loadMore)
-                try? await Task.sleep(nanoseconds: 600_000_000)
+                try? await Task.sleep(nanoseconds: 900_000_000)
                 continue
             }
             if best == nil, !snap.name.isEmpty { best = snap }
@@ -628,6 +905,45 @@ final class DouyinWeb: NSObject {
         webView = nil
         host?.orderOut(nil)
         host = nil
+        desktopView = nil
+        desktopHost?.orderOut(nil)
+        desktopHost = nil
+    }
+
+    /// 桌面通道的离屏 WebView。
+    private func ensureDesktopView() -> WKWebView {
+        let logged = LoginStore.shared.isLoggedIn(.douyin)
+        if let wv = desktopView, logged == desktopUsingLoginStore { return wv }
+        desktopView = nil
+        desktopHost?.orderOut(nil)
+        desktopHost = nil
+        desktopUsingLoginStore = logged
+
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = logged ? LoginStore.shared.dataStore(for: .douyin) : .default()
+        cfg.userContentController.addUserScript(
+            WKUserScript(source: Self.hook + ";\n" + Self.postsParser,
+                         injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        )
+        let size = NSRect(x: 0, y: 0, width: 1280, height: 900)
+        let wv = WKWebView(frame: size, configuration: cfg)
+        wv.customUserAgent = Self.desktopUA
+        wv.navigationDelegate = schemeGuard
+        wv.setValue(false, forKey: "drawsBackground")
+
+        let win = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: size.width, height: size.height),
+                           styleMask: [.borderless], backing: .buffered, defer: false)
+        win.contentView = wv
+        win.ignoresMouseEvents = true
+        win.isReleasedWhenClosed = false
+        win.isExcludedFromWindowsMenu = true
+        win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .transient]
+        win.animationBehavior = .none
+        win.orderFrontRegardless()
+
+        desktopView = wv
+        desktopHost = win
+        return wv
     }
 
     private func ensureWebView() -> WKWebView {
@@ -679,6 +995,9 @@ final class DouyinWeb: NSObject {
         let fans: Int
         let bio: String
         let posts: [RawPost]
+        var more: Int? = nil
+        /// 主页标注的作品总数（`user_info.aweme_count`）。
+        var total: Int? = nil
         let dbg: Int
         let u: String
     }
@@ -751,6 +1070,28 @@ extension WKWebView {
             self.evaluateJavaScript(script) { result, _ in
                 cont.resume(returning: result as? String)
             }
+        }
+    }
+
+    /// 能在页面里 `await` 的版本。
+    ///
+    /// `evaluateJavaScript` 遇到 `async function` 只会拿到一个 `[object Promise]`，
+    /// 想「在页面内先发请求再读结果」就必须走 `callAsyncJavaScript`（它支持顶层 await）。
+    func callAsyncJavaScriptString(_ body: String, arguments: [String: Any] = [:]) async -> String? {
+        await withCheckedContinuation { cont in
+            self.callAsyncJavaScript(body,
+                                     arguments: arguments,
+                                     in: nil,
+                                     in: .page,
+                                     completionHandler: { result in
+                switch result {
+                case .success(let value):
+                    if let s = value as? String { cont.resume(returning: s) }
+                    else { cont.resume(returning: "\(value)") }
+                case .failure(let error):
+                    cont.resume(returning: "ERR: \(error.localizedDescription)")
+                }
+            })
         }
     }
 }
