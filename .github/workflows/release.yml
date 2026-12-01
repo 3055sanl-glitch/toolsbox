@@ -1,0 +1,38 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-intel:
+    runs-on: macos-15-intel   # macos-13/14 已退役；不要交叉编译
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - name: Show Swift version
+        run: swift --version
+      - name: License gate (GPL/AGPL/no-license -> red)
+        run: cargo install cargo-deny --locked && cargo deny check licenses
+      - name: Test backend
+        run: cargo test --target x86_64-apple-darwin --workspace
+      - name: Build app + dmg
+        run: bash scripts/build_swift_app.sh release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workbench-dmg-intel
+          path: dist/*.dmg
+
+  guard-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: compile-only guard (release binary stays x64)
+        run: cargo check --target aarch64-apple-darwin --workspace

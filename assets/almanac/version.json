@@ -1,0 +1,26 @@
+{
+  "data_version": "lunar-python-1.4.9",
+  "source": "6tail/lunar-python",
+  "source_url": "https://github.com/6tail/lunar-python",
+  "license": "MIT",
+  "license_notice": "宜忌数据由 6tail Lunar（MIT）生成；请保留本声明于 THIRD_PARTY_LICENSES.md",
+  "disclaimer": "宜忌属民俗数据，不同历书口径不一致，仅作参考；本资源可整体替换。",
+  "fields": [
+    "date",
+    "lunar",
+    "lunar_ymd",
+    "year_ganzhi",
+    "month_ganzhi",
+    "day_ganzhi",
+    "yi",
+    "ji",
+    "chong",
+    "sha",
+    "jishen",
+    "xiongsha",
+    "jieqi",
+    "festivals"
+  ],
+  "generated_by": "tools/gen_almanac.py（构建期，运行期零依赖）",
+  "gpl_excluded": true
+}

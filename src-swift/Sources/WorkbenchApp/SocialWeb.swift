@@ -1,0 +1,865 @@
+import AppKit
+import WebKit
+import CryptoKit
+
+// MARK: - 通用串行闸门
+
+/// 一个离屏 WebView 一次只能跑一页，多个作者/多个平台要排队。
+/// 抓取期间页面在跑 JS 挑战，并发加载只会互相抢资源、都变慢。
+actor WebGate {
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func lock() async {
+        if !busy { busy = true; return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func unlock() {
+        if waiters.isEmpty {
+            busy = false
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
+}
+
+// MARK: - 小红书
+
+struct XhsNote: Hashable {
+    var id: String
+    var isVideo: Bool
+    var title: String
+    var cover: String
+    var likes: String
+    /// 匿名态拿不到笔记页（会跳验证码），有 note_id + token 才拼得出可打开的链接。
+    var openURL: String?
+}
+
+struct XhsSnapshot {
+    var uid: String
+    var name: String
+    var avatar: String?
+    var fans: String?
+    var bio: String?
+    var ip: String?
+    var notes: [XhsNote]
+}
+
+/// 小红书主页。
+///
+/// 匿名访问时笔记列表由页面自己发 `/api/sns/web/v1/user_posted` 拉取，
+/// 作者资料来自 `/api/sns/web/v1/user/otherinfo`。两个接口都带 `x-s` 签名，
+/// 纯 HTTP 拼不出来 —— 和抖音同一套思路：开离屏 WebView 让页面自己请求，
+/// 注入钩子把它发出去的响应录下来，再在页面内解析成精简结构回传。
+///
+/// 已知边界：**笔记详情页**匿名会被 `website-login/captcha` 拦下，
+/// 且列表里的 `data-note-id` 是空的，所以只做「作者 + 作品列表」，
+/// 卡片点开走「封面 + 说明 + 去 App/网页看」这种降级阅读态。
+@MainActor
+final class XhsWeb: NSObject {
+    static let shared = XhsWeb()
+
+    enum Failure: Error {
+        case badLink
+        case timeout
+        case empty
+
+        var message: String {
+            switch self {
+            case .badLink: return "没认出这个小红书链接：请粘作者主页或 xhslink.cn 分享链接"
+            case .timeout: return "小红书主页加载超时：网络慢或被风控，稍后再试"
+            case .empty: return "这位作者暂时没有公开笔记"
+            }
+        }
+    }
+
+    private static let mobileUA =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 "
+        + "(KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+
+    private static let hook = #"""
+    (function(){
+      if (window.__wbXhs) { return; }
+      window.__wbXhs = { posted: '', info: '', feed: '' };
+      function note(u, t){
+        try {
+          var s = String(u || '');
+          if (s.indexOf('user_posted') >= 0) window.__wbXhs.posted = t;
+          else if (s.indexOf('otherinfo') >= 0) window.__wbXhs.info = t;
+          else if (s.indexOf('/feed') >= 0 || s.indexOf('note_detail') >= 0) window.__wbXhs.feed = t;
+        } catch (e) {}
+      }
+      var oo = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function(m, u){ this.__u = u; return oo.apply(this, arguments); };
+      var os = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.send = function(){
+        var x = this;
+        x.addEventListener('load', function(){ note(x.__u || '', x.responseText || ''); });
+        return os.apply(this, arguments);
+      };
+      if (window.fetch) {
+        var of = window.fetch;
+        window.fetch = function(input){
+          var u = (typeof input === 'string') ? input : ((input && input.url) || '');
+          return of.apply(this, arguments).then(function(r){
+            try { r.clone().text().then(function(t){ note(u, t); }).catch(function(){}); } catch (e) {}
+            return r;
+          });
+        };
+      }
+    })();
+    """#
+
+    /// 页面内解析：资料走接口，卡片走 DOM（DOM 里的封面已经带好了 CDN 参数）。
+    private static let extract = #"""
+    (function(){
+      var out = { name: '', avatar: '', fans: '', bio: '', ip: '', uid: '', notes: [], dom: 0, api: 0 };
+      // 首选：首屏 SSR 里的 profile.userInfo（不用等 XHR，最稳）
+      try {
+        var st = window.__INITIAL_STATE__ || {};
+        var ui = (st.profile || {}).userInfo || {};
+        if (ui.nickname) {
+          out.name = ui.nickname;
+          out.fans = ui.fans || '';
+          // 头像：资料页大图是 imageb，images 是小图，两个都试；
+          // 访客态下两个字段都可能为空，后面还有 DOM 兜底。
+          out.avatar = ui.imageb || ui.images || '';
+          out.bio = ui.desc || '';
+        }
+      } catch (e) {}
+      try {
+        var info = window.__wbXhs && window.__wbXhs.info;
+        if (info) {
+          var d = (JSON.parse(info).data) || {};
+          var b = d.basic_info || {};
+          if (!out.name) out.name = b.nickname || '';
+          if (!out.avatar) out.avatar = b.imageb || b.images || '';
+          if (!out.bio) out.bio = b.desc || '';
+          out.ip = b.ip_location || '';
+          (d.interactions || []).forEach(function(x){
+            if (x.type === 'fans') out.fans = x.count || '';
+          });
+        }
+      } catch (e) {}
+      try {
+        var parts = location.pathname.split('/');
+        out.uid = parts[parts.length - 1] || '';
+      } catch (e) {}
+
+      // 列表接口：补齐 type / 点赞 / 封面（DOM 没有点赞数）
+      var apiNotes = [];
+      try {
+        var posted = window.__wbXhs && window.__wbXhs.posted;
+        if (posted) {
+          var j = JSON.parse(posted);
+          apiNotes = ((j.data || {}).notes) || [];
+        }
+      } catch (e) {}
+      out.api = apiNotes.length;
+
+      var secs = document.querySelectorAll('section.note-item, .note-item');
+      out.dom = secs.length;
+      for (var i = 0; i < secs.length; i++) {
+        var sec = secs[i];
+        var img = sec.querySelector('img');
+        var domCover = img ? (img.currentSrc || img.getAttribute('src') || '') : '';
+        var isVideo = !!sec.querySelector('.play-icon, .video-icon');
+        var a = sec.querySelector('a.cover') || sec.querySelector('a[href*="/explore/"]');
+        var href = a ? (a.getAttribute('href') || '') : '';
+        var nid = sec.getAttribute('data-note-id') || '';
+        var tok = '';
+        var ti = href.indexOf('xsec_token=');
+        if (ti >= 0) {
+          tok = href.slice(ti + 11).split('&')[0];
+        }
+        var title = '';
+        var cap = sec.querySelector('.footer .title, .title');
+        if (cap) title = (cap.textContent || '').trim();
+        var likes = '';
+        var lk = sec.querySelector('.like-wrapper .count, .count');
+        if (lk) likes = (lk.textContent || '').trim();
+
+        // 接口里按顺序对齐，title / likes / 封面都能补上
+        var api = apiNotes[i] || {};
+        if (!title) title = api.display_title || '';
+        if (!likes) likes = ((api.interact_info || {}).liked_count) || '';
+        if (!isVideo) isVideo = (api.type === 'video');
+
+        // 封面清晰度：列表 API 的 info_list 里 WB_DFT 才是正文清晰度，
+        // 首页卡片上的 <img> 有时只是 prv 预览图（几 KB，放大就是马赛克）。
+        var apiCover = '';
+        try {
+          var il = ((api.cover || {}).info_list) || [];
+          for (var k = 0; k < il.length; k++) {
+            if (il[k].image_scene === 'WB_DFT') { apiCover = il[k].url; break; }
+          }
+          if (!apiCover && il.length) apiCover = il[il.length - 1].url;
+        } catch (e) {}
+        var cover = apiCover || domCover;
+        if (cover.indexOf('_prv_') >= 0 && apiCover) cover = apiCover;
+        // 接口给的是 http 绝对地址，App 里 ATS 不许明文 http，统一升成 https。
+        cover = cover.replace(/^http:\/\//, 'https://');
+        if (!cover) continue;
+
+        var open = '';
+        if (nid) {
+          open = 'https://www.xiaohongshu.com/explore/' + nid + (tok ? ('?xsec_token=' + tok) : '');
+        }
+        out.notes.push({ id: nid, v: isVideo, t: title, c: cover, l: likes, o: open });
+      }
+
+      // 兜底：WKWebView 里 __INITIAL_STATE__ 会被 hydration 清掉，用标题与可见文本捞昵称/粉丝。
+      try {
+        if (!out.name && document.title) {
+          var t0 = document.title;
+          var sep = t0.indexOf(' - ');
+          out.name = (sep > 0 ? t0.slice(0, sep) : t0).trim();
+        }
+        if (!out.fans) {
+          var txt = (document.body.innerText || '').replace(/\s+/g, ' ');
+          var fm = txt.match(/粉丝\s*([0-9]+(?:\.[0-9]+)?[万千]?)/);
+          if (fm) out.fans = fm[1];
+        }
+        // 头像 DOM 兜底：资料页头像必然从小红书头像 CDN 出（src 含 sns-avatar）。
+        if (!out.avatar) {
+          var av = document.querySelector('.user-avatar img, .avatar-item img, .info-detail img, img[src*="sns-avatar"]');
+          if (av) out.avatar = av.currentSrc || av.getAttribute('src') || '';
+        }
+        if (out.avatar) out.avatar = out.avatar.replace(/^http:\/\//, 'https://');
+      } catch (e) {}
+      return JSON.stringify(out);
+    })();
+    """#
+
+    private static let extractWithToken = #"""
+    (function(){
+      var out = { name: '', avatar: '', fans: '', bio: '', ip: '', uid: '', notes: [] };
+      try {
+        var info = window.__wbXhs && window.__wbXhs.info;
+        if (info) {
+          var d = (JSON.parse(info).data) || {};
+          var b = d.basic_info || {};
+          out.name = b.nickname || '';
+          out.avatar = b.imageb || b.images || '';
+          out.bio = b.desc || '';
+          out.ip = b.ip_location || '';
+          (d.interactions || []).forEach(function(x){
+            if (x.type === 'fans') out.fans = x.count || '';
+          });
+        }
+      } catch (e) {}
+      try {
+        var parts = location.pathname.split('/');
+        out.uid = parts[parts.length - 1] || '';
+      } catch (e) {}
+      try {
+        var posted = window.__wbXhs && window.__wbXhs.posted;
+        if (posted) {
+          var j = JSON.parse(posted);
+          var list = ((j.data || {}).notes) || [];
+          var tq = '';
+          var q = location.search;
+          var ti = q.indexOf('xsec_token=');
+          if (ti >= 0) tq = q.slice(ti + 11).split('&')[0];
+          for (var i = 0; i < list.length; i++) {
+            var n = list[i];
+            var cover = '';
+            var il = ((n.cover || {}).info_list) || [];
+            for (var k = 0; k < il.length; k++) {
+              if (il[k].image_scene === 'WB_DFT') { cover = il[k].url; break; }
+            }
+            if (!cover && il.length) cover = il[0].url;
+            if (!cover) continue;
+            var nid = n.note_id || '';
+            var tok = n.xsec_token || tq;
+            var open = nid ? ('https://www.xiaohongshu.com/explore/' + nid + (tok ? ('?xsec_token=' + tok) : '')) : '';
+            out.notes.push({ id: nid, v: n.type === 'video', t: n.display_title || '',
+                             c: cover, l: ((n.interact_info || {}).liked_count) || '', o: open });
+          }
+        }
+      } catch (e) {}
+      return JSON.stringify(out);
+    })();
+    """#
+
+    private var webView: WKWebView?
+    /// 小红书页面也会往 App scheme 跳，拦掉免得弹系统框。
+    private let schemeGuard = SchemeGuard()
+    private var host: NSWindow?
+    private var usingLoginStore = false
+    private let gate = WebGate()
+    private var cache: [String: (snap: XhsSnapshot, at: Date)] = [:]
+
+    /// 分享短链 → 带 `xsec_token` 的主页地址。匿名访问全靠这个 token，丢了就是空白页。
+    func resolveProfileURL(from raw: String) async -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        if text.contains("xiaohongshu.com/user/profile/") {
+            return text.hasPrefix("http") ? text : "https://" + text
+        }
+
+        guard let url = Self.firstURL(in: text) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue(Self.mobileUA, forHTTPHeaderField: "User-Agent")
+        guard let (_, resp) = try? await URLSession.shared.data(for: req),
+              let final = resp.url?.absoluteString,
+              final.contains("/user/profile/") else { return nil }
+        return final
+    }
+
+    func snapshot(profileURL: String) async throws -> XhsSnapshot {
+        if let hit = cache[profileURL], Date().timeIntervalSince(hit.at) < 180 { return hit.snap }
+
+        await gate.lock()
+        do {
+            let snap = try await load(profileURL)
+            cache[profileURL] = (snap, Date())
+            await gate.unlock()
+            return snap
+        } catch {
+            await gate.unlock()
+            throw error
+        }
+    }
+
+    /// 诊断用：把列表接口原文吐出来，看封面的字段结构。
+    func dumpPosted(profileURL: String) async -> String {
+        guard let url = URL(string: profileURL) else { return "{}" }
+        let view = ensureWebView()
+        view.evaluateJavaScript("window.__wbXhs = { posted: '', info: '', feed: '' };") { _, _ in }
+        view.load(URLRequest(url: url))
+        for _ in 0..<24 {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if let raw = await view.evaluateJavaScriptAsync("(window.__wbXhs||{}).posted||''"),
+               raw.count > 100 { return raw }
+        }
+        return "{}"
+    }
+
+    // MARK: 笔记详情（本地震读器用）
+
+    struct NoteDetail {
+        var images: [String]
+        var videoURL: String?
+        var title: String
+        var desc: String
+    }
+
+    /// 页面内解析：笔记详情接口（`/api/sns/web/v1/feed`）给出整组图与视频流地址；
+    /// 接口没回来时用 DOM 里的轮播图与 `<video>` 兜底。
+    private static let extractNote = #"""
+    (function(){
+      var out = { imgs: [], v: '', t: '', d: '' };
+      try {
+        var raw = window.__wbXhs && window.__wbXhs.feed;
+        if (raw) {
+          var j = JSON.parse(raw);
+          var items = (j.data && j.data.items) || [];
+          if (items.length) {
+            var n = items[0].note_card || {};
+            out.t = n.title || '';
+            out.d = n.desc || '';
+            var il = n.image_list || [];
+            for (var i = 0; i < il.length; i++) {
+              var u = il[i].url_default || '';
+              if (!u) {
+                var lis = il[i].info_list || [];
+                for (var k = 0; k < lis.length; k++) {
+                  if (lis[k].image_scene === 'WB_DFT') { u = lis[k].url; break; }
+                }
+                if (!u && lis.length) u = lis[lis.length - 1].url;
+              }
+              if (u) out.imgs.push(u.replace(/^http:\/\//, 'https://'));
+            }
+            try {
+              var st = (((n.video || {}).media || {}).stream || {});
+              var all = (st.h264 || []).concat(st.avc || [], st.h265 || [], st.hevc || []);
+              for (var s = 0; s < all.length; s++) {
+                var mu = all[s].master_url || ((all[s].backup_urls || [])[0]) || '';
+                if (mu) { out.v = mu; break; }
+              }
+            } catch (e) {}
+          }
+        }
+      } catch (e) {}
+      if (!out.imgs.length) {
+        try {
+          var list = document.querySelectorAll('.note-slider img, .media-container img, .note-detail img');
+          for (var q = 0; q < list.length; q++) {
+            var src = list[q].currentSrc || list[q].getAttribute('src') || '';
+            if (src.indexOf('http') === 0 && src.indexOf('avatar') < 0 && src.indexOf('logo') < 0) {
+              out.imgs.push(src.replace(/^http:\/\//, 'https://'));
+            }
+          }
+        } catch (e) {}
+      }
+      if (!out.v) {
+        try {
+          var vd = document.querySelector('video source, video');
+          var vs = vd ? (vd.getAttribute('src') || '') : '';
+          if (vs.indexOf('http') === 0) out.v = vs;
+        } catch (e) {}
+      }
+      return JSON.stringify(out);
+    })()
+    """#
+
+    private struct RawNoteDetail: Decodable {
+        let imgs: [String]
+        let v: String
+        let t: String
+        let d: String
+    }
+
+    /// 读一篇笔记的完整内容（整组图片 / 视频直链 / 标题正文）。
+    /// 已登录时页面用平台专属存储，匿名时多数会被验证码拦下 —— 返回 nil 交给上层兜底。
+    /// 结果按链接缓存 10 分钟，翻回同一条笔记不重复开页面。
+    func noteDetail(url raw: String) async -> NoteDetail? {
+        if let hit = noteCache[raw], Date().timeIntervalSince(hit.at) < 600 {
+            return hit.detail
+        }
+        guard let url = URL(string: raw) else { return nil }
+
+        await gate.lock()
+        defer { Task { await gate.unlock() } }
+
+        let view = ensureWebView()
+        view.evaluateJavaScript("window.__wbXhs = { posted: '', info: '', feed: '' };") { _, _ in }
+        view.load(URLRequest(url: url))
+
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let json = await view.evaluateJavaScriptAsync(Self.extractNote),
+                  let data = json.data(using: .utf8),
+                  let d = try? JSONDecoder().decode(RawNoteDetail.self, from: data) else { continue }
+            if !d.imgs.isEmpty || !d.v.isEmpty {
+                let detail = NoteDetail(images: d.imgs.filter { $0.hasPrefix("http") },
+                                        videoURL: d.v.isEmpty ? nil : d.v,
+                                        title: d.t,
+                                        desc: d.d)
+                noteCache[raw] = (detail, Date())
+                return detail
+            }
+        }
+        return nil
+    }
+
+    private var noteCache: [String: (detail: NoteDetail, at: Date)] = [:]
+
+    private func load(_ profileURL: String) async throws -> XhsSnapshot {
+        guard let url = URL(string: profileURL) else { throw Failure.badLink }
+        let view = ensureWebView()
+        view.evaluateJavaScript("window.__wbXhs = { posted: '', info: '', feed: '' };") { _, _ in }
+        view.load(URLRequest(url: url))
+
+        // 首屏要跑完签名脚本 + 两次 XHR，实测 8~14 秒；给 30 秒兜住慢网络。
+        let deadline = Date().addingTimeInterval(30)
+        var best: XhsSnapshot?
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard let json = await view.evaluateJavaScriptAsync(Self.extract),
+                  let data = json.data(using: .utf8),
+                  let raw = try? JSONDecoder().decode(Raw.self, from: data) else { continue }
+
+            let snap = XhsSnapshot(uid: raw.uid,
+                                   name: raw.name,
+                                   avatar: raw.avatar.isEmpty ? nil : raw.avatar,
+                                   fans: raw.fans.isEmpty ? nil : raw.fans,
+                                   bio: raw.bio.isEmpty ? nil : raw.bio,
+                                   ip: raw.ip.isEmpty ? nil : raw.ip,
+                                   notes: raw.notes.compactMap { n in
+                                       guard !n.c.isEmpty else { return nil }
+                                       return XhsNote(id: n.id,
+                                                      isVideo: n.v,
+                                                      title: n.t,
+                                                      cover: n.c,
+                                                      likes: n.l,
+                                                      openURL: n.o.isEmpty ? nil : n.o)
+                                   })
+            // DOM 首屏比列表接口早到，此时封面还是 `!prv_1` 预览图（几 KB，放大就是马赛克）。
+            // 所以接口没回来时先记成兜底，继续等真正的 WB_DFT 封面。
+            if !snap.notes.isEmpty, raw.api > 0 { return snap }
+            if best == nil, !snap.notes.isEmpty { best = snap }
+            else if best == nil, !snap.name.isEmpty { best = snap }
+        }
+        if let best, !best.name.isEmpty { return best }
+        throw Failure.timeout
+    }
+
+    private func ensureWebView() -> WKWebView {
+        // 登录后换成平台专属持久存储：页面看到真人会话，笔记列表与详情都能读；
+        // 未登录仍用一次性存储（每次都是「第一次访问」，页面才会重新发请求）。
+        let logged = LoginStore.shared.isLoggedIn(.xiaohongshu)
+        if let wv = webView, logged == usingLoginStore { return wv }
+        if webView != nil {
+            webView = nil
+            host?.orderOut(nil)
+            host = nil
+        }
+        usingLoginStore = logged
+
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = logged ? LoginStore.shared.dataStore(for: .xiaohongshu) : .nonPersistent()
+        cfg.applicationNameForUserAgent =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+            + "(KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+        cfg.userContentController.addUserScript(
+            WKUserScript(source: Self.hook, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        )
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1200, height: 1400), configuration: cfg)
+        wv.navigationDelegate = schemeGuard
+        wv.setValue(false, forKey: "drawsBackground")
+
+        let win = NSWindow(contentRect: NSRect(x: -8000, y: -8000, width: 1200, height: 1400),
+                           styleMask: [.borderless], backing: .buffered, defer: false)
+        win.contentView = wv
+        win.ignoresMouseEvents = true
+        win.isReleasedWhenClosed = false
+        // 离屏渲染窗口：藏掉，不进窗口菜单 / 调度中心。
+        win.isExcludedFromWindowsMenu = true
+        win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .transient]
+        win.animationBehavior = .none
+        win.orderFrontRegardless()
+
+        webView = wv
+        host = win
+        return wv
+    }
+
+    private struct Raw: Decodable {
+        let name: String
+        let avatar: String
+        let fans: String
+        let bio: String
+        let ip: String
+        let uid: String
+        let notes: [RawNote]
+        /// 列表接口这次拿到了几条：0 表示还在等 XHR，此时封面只有 DOM 的预览图。
+        let api: Int
+    }
+
+    private struct RawNote: Decodable {
+        let id: String
+        let v: Bool
+        let t: String
+        let c: String
+        let l: String
+        let o: String
+    }
+
+    static func firstURL(in text: String) -> URL? {
+        guard let re = try? NSRegularExpression(pattern: "https?://[^\\s，。、）)]+"),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let r = Range(m.range, in: text) else { return nil }
+        return URL(string: String(text[r]))
+    }
+}
+
+
+// MARK: - 酷安编辑精选
+
+/// 一条「编辑精选」文章。
+struct EditorChoicePost: Hashable {
+    var id: String
+    var title: String
+    var author: String
+    var avatar: String?
+    var date: String
+    var device: String
+    var text: String
+    var images: [String]
+    var likes: String
+}
+
+/// 酷安帖子正文里的一个块（段落 / 图 / 图注）。顺序按网页原样保留。
+enum CoolapkBlock: Hashable {
+    case text(String)
+    case image(String)
+    case caption(String)
+}
+
+/// 帖子详情页解析出来的完整内容（标题、作者、正文块、互动数）。
+struct CoolapkPost: Hashable {
+    var id: String
+    var title: String
+    var author: String
+    var avatar: String?
+    var date: String
+    var device: String
+    var likes: String
+    var replies: String
+    var favorites: String
+    var blocks: [CoolapkBlock]
+
+    var imageCount: Int { blocks.filter { if case .image = $0 { return true }; return false }.count }
+}
+
+/// 酷安。
+///
+/// 结论（评估过 <https://github.com/Coolapk-UWP/Coolapk-API-Collect>）：
+/// 官方 `api.coolapk.com` 的 `X-App-Token` v1 可以按文档算出来，但本机 IP 一律被 WAF
+/// 拦成 HTTP 567；网页端 `coolapk.com/u/<uid>` 只给「请用手机 APP 扫码查看」。
+/// 唯一稳定可读的是**服务端渲染**的编辑精选页 `coolapk.com/editorChoice`，
+/// 所以酷安这一路改成「只读编辑精选」，不再有登录、也不再有作者作品。
+enum CoolapkEditor {
+    enum Failure: Error, Equatable {
+        case blocked(Int)
+        case empty
+        case decode
+
+        var message: String {
+            switch self {
+            case .blocked(let code): return "酷安返回 HTTP \(code)，可能被风控拦截，稍后再试"
+            case .empty: return "编辑精选页暂时没有内容"
+            case .decode: return "编辑精选页结构变了，解析不出条目"
+            }
+        }
+    }
+
+    static let pageURL = "https://www.coolapk.com/editorChoice"
+
+    /// 保留旧调用点的 UID 提取（关注作者时仍要判断「这是不是酷安链接」）。
+    nonisolated static func uid(in raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty, text.allSatisfy({ $0.isNumber }) { return text }
+        if let re = try? NSRegularExpression(pattern: "coolapk\\.com/u/(\\d+)"),
+           let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           m.numberOfRanges > 1,
+           let r = Range(m.range(at: 1), in: text) {
+            return String(text[r])
+        }
+        return text
+    }
+
+    /// 抓编辑精选首页。纯 HTTP + 正则解析 —— 页面是服务端渲染的，不需要 WebView。
+    static func fetch() async throws -> [EditorChoicePost] {
+        guard let url = URL(string: pageURL) else { throw Failure.decode }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+                     + "(KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+                     forHTTPHeaderField: "User-Agent")
+        req.setValue(pageURL, forHTTPHeaderField: "Referer")
+        req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+            throw Failure.blocked(http.statusCode)
+        }
+        guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            throw Failure.decode
+        }
+        let posts = parse(html)
+        if posts.isEmpty { throw Failure.empty }
+        return posts
+    }
+
+    /// 抓帖子详情页：`coolapk.com/feed/<id>` 也是服务端渲染的，正文全文 + 插图 + 图注都在里面。
+    /// 编辑精选页只给摘要（结尾「查看更多」），点开看全文必须再取一次这一页。
+    static func article(id: String) async throws -> CoolapkPost {
+        guard let url = URL(string: "https://www.coolapk.com/feed/\(id)") else { throw Failure.decode }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+                     + "(KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+                     forHTTPHeaderField: "User-Agent")
+        req.setValue(pageURL, forHTTPHeaderField: "Referer")
+        req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+            throw Failure.blocked(http.statusCode)
+        }
+        guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+              let post = parseArticle(html, id: id) else {
+            throw Failure.decode
+        }
+        return post
+    }
+
+    /// 详情页 → CoolapkPost。标题/作者/设备在正文之前，正文块按网页顺序切。
+    static func parseArticle(_ html: String, id: String) -> CoolapkPost? {
+        let bodyStart = html.range(of: "class=\"feed-article-message\"")?.lowerBound ?? html.startIndex
+        let bodyEnd = html.range(of: "class=\"feed-status\"", range: bodyStart..<html.endIndex)?.lowerBound
+            ?? html.endIndex
+        let head = String(html[html.startIndex..<bodyStart])
+        let body = String(html[bodyStart..<bodyEnd])
+
+        let title = clean(first(#"class="message-title"[\s\S]*?<p[^>]*>([\s\S]*?)</p>"#, in: head) ?? "")
+        let author = clean(first(#"class="username-item"[\s\S]*?<p[^>]*>([\s\S]*?)</p>"#, in: head) ?? "")
+        let meta = first(#"class="username-item"[\s\S]*?</p>\s*<p[^>]*>([\s\S]*?)</p>"#, in: head) ?? ""
+        let date = firstMatch(#"(\d{4}-\d{2}-\d{2})"#, in: meta) ?? ""
+        let device = clean(first(#"class="username-item"[\s\S]*?<span[^>]*>([\s\S]*?)</span>"#, in: head) ?? "")
+        let avatar = first(#"<img[^>]+src="(https?://avatar\.coolapk\.com/[^"]+)""#, in: head)?
+            .replacingOccurrences(of: "http://", with: "https://")
+        let likes = clean(first(#"class="feed-like"[\s\S]*?<a[^>]*>([\s\S]*?)</a>"#, in: html) ?? "")
+        let replies = clean(first(#"class="feed-reply"[\s\S]*?<a[^>]*>([\s\S]*?)</a>"#, in: html) ?? "")
+        let favorites = clean(first(#"class="feed-favorite"[\s\S]*?<a[^>]*>([\s\S]*?)</a>"#, in: html) ?? "")
+
+        let blocks = parseBlocks(body)
+        guard !title.isEmpty || !blocks.isEmpty else { return nil }
+        return CoolapkPost(id: id,
+                           title: title,
+                           author: author.isEmpty ? "酷安" : author,
+                           avatar: avatar,
+                           date: date,
+                           device: device,
+                           likes: likes,
+                           replies: replies,
+                           favorites: favorites,
+                           blocks: blocks)
+    }
+
+    /// 正文块解析：按文档顺序抓 `<p …>…</p>` 与 `<img …>`。
+    /// `<p>` 里带居中 + 灰色的是图注，其余当正文段落。
+    static func parseBlocks(_ body: String) -> [CoolapkBlock] {
+        let pattern = #"<p\b([^>]*)>([\s\S]*?)</p>|<img\b([^>]*)>"#
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+        var out: [CoolapkBlock] = []
+        let ns = body as NSString
+        for m in re.matches(in: body, range: NSRange(location: 0, length: ns.length)) {
+            let pAttrs = m.range(at: 1).location != NSNotFound ? ns.substring(with: m.range(at: 1)) : nil
+            let pInner = m.range(at: 2).location != NSNotFound ? ns.substring(with: m.range(at: 2)) : nil
+            let imgAttrs = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)) : nil
+
+            if let pAttrs, let pInner {
+                var text = inline(pInner)
+                text = text.replacingOccurrences(of: "查看更多", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                let flatAttrs = pAttrs.replacingOccurrences(of: " ", with: "")
+                let isCaption = flatAttrs.contains("text-align:center")
+                    && (flatAttrs.contains("BDBDBD") || flatAttrs.contains("999999"))
+                out.append(isCaption ? .caption(text) : .text(text))
+            } else if let imgAttrs {
+                // 表情图（feed-emoji）已经在正文里换成 [表情] 文字了，这里跳过。
+                guard !imgAttrs.contains("feed-emoji") else { continue }
+                guard let src = first(#"src="([^"]+)""#, in: imgAttrs) else { continue }
+                var url = src.replacingOccurrences(of: "&amp;", with: "&")
+                if url.hasPrefix("//") { url = "https:" + url }
+                url = url.replacingOccurrences(of: "http://", with: "https://")
+                guard !url.isEmpty else { continue }
+                out.append(.image(url))
+            }
+        }
+        return out
+    }
+
+    /// 段落内联内容：表情图 → `[笑哭]`，`<br>` → 换行，其余标签清掉。
+    private static func inline(_ raw: String) -> String {
+        var s = raw
+        // 酷安表情是 <img class="feed-emoji" src="…" alt="笑哭"/>，alt 就是表情名。
+        if let re = try? NSRegularExpression(pattern: #"<img\b[^>]*feed-emoji[^>]*>"#) {
+            let ns = s as NSString
+            var result = ""
+            var cursor = 0
+            for m in re.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+                let tag = ns.substring(with: m.range)
+                let alt = first(#"alt="([^"]*)""#, in: tag) ?? ""
+                result += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+                result += alt.isEmpty ? "" : " [\(alt)] "
+                cursor = m.range.location + m.range.length
+            }
+            result += ns.substring(from: cursor)
+            s = result
+        }
+        s = s.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression)
+        return clean(s)
+    }
+
+    /// 按 `id="feed-<数字>"` 切块，每块正好是一篇文章。
+    static func parse(_ html: String) -> [EditorChoicePost] {
+        let starts = matches(#"<div id="feed-(\d+)""#, in: html, group: 1, ranges: true)
+        guard !starts.isEmpty else { return [] }
+
+        var out: [EditorChoicePost] = []
+        for (idx, hit) in starts.enumerated() {
+            let begin = hit.location
+            let end = idx + 1 < starts.count ? starts[idx + 1].location : html.count
+            guard end > begin, let range = Range(NSRange(location: begin, length: end - begin), in: html) else { continue }
+            let block = String(html[range])
+
+            let title = clean(first(#"class="message-title"[\s\S]*?<p[^>]*>([\s\S]*?)</p>"#, in: block) ?? "")
+            let author = clean(first(#"class="username-item"[\s\S]*?<p[^>]*>([\s\S]*?)</p>"#, in: block) ?? "")
+            let meta = first(#"class="username-item"[\s\S]*?</p>\s*<p[^>]*>([\s\S]*?)</p>"#, in: block) ?? ""
+            let date = firstMatch(#"(\d{4}-\d{2}-\d{2})"#, in: meta) ?? ""
+            let device = clean(first(#"class="username-item"[\s\S]*?<span[^>]*>([\s\S]*?)</span>"#, in: block) ?? "")
+            let avatar = first(#"<img[^>]+src="(https?://avatar\.coolapk\.com/[^"]+)""#, in: block)
+            let text = clean(first(#"class="feed-article-message"[\s\S]*?<p[^>]*>([\s\S]*?)</p>"#, in: block) ?? "")
+                .replacingOccurrences(of: "查看更多", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let likes = clean(first(#"class="feed-like"[\s\S]*?<a[^>]*>([\s\S]*?)</a>"#, in: block) ?? "")
+            let images = allMatches(#"<img[^>]+class="message-image-\d+"[^>]+src="([^"]+)""#, in: block)
+                .map { $0.replacingOccurrences(of: "http://", with: "https://") }
+
+            guard !title.isEmpty || !text.isEmpty else { continue }
+            out.append(EditorChoicePost(id: hit.value,
+                                        title: title.isEmpty ? "酷安精选" : title,
+                                        author: author.isEmpty ? "酷安" : author,
+                                        avatar: avatar,
+                                        date: date,
+                                        device: device,
+                                        text: text,
+                                        images: images,
+                                        likes: likes))
+        }
+        return out
+    }
+
+    // MARK: 正则小工具
+
+    private struct Hit {
+        let value: String
+        let location: Int
+    }
+
+    private static func matches(_ pattern: String, in text: String,
+                               group: Int, ranges: Bool) -> [Hit] {
+        guard ranges, let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return re.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { m in
+            guard m.numberOfRanges > group, let r = Range(m.range(at: group), in: text) else { return nil }
+            return Hit(value: String(text[r]), location: m.range.location)
+        }
+    }
+
+    private static func first(_ pattern: String, in text: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              m.numberOfRanges > 1,
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return String(text[r])
+    }
+
+    private static func firstMatch(_ pattern: String, in text: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              m.numberOfRanges > 1,
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return String(text[r])
+    }
+
+    private static func allMatches(_ pattern: String, in text: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return re.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { m in
+            guard m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: text) else { return nil }
+            return String(text[r])
+        }
+    }
+
+    /// 去标签 + 解实体 + 压空白。
+    private static func clean(_ raw: String) -> String {
+        var s = raw
+        s = s.replacingOccurrences(of: "<br\\s*/?>", with: "\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        let entities = [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""),
+                        ("&#39;", "'"), ("&amp;", "&"), ("&mdash;", "—"), ("&hellip;", "…")]
+        for (k, v) in entities { s = s.replacingOccurrences(of: k, with: v) }
+        s = s.replacingOccurrences(of: "[ \\t]+", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

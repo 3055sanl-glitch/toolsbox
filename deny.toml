@@ -1,0 +1,43 @@
+# cargo deny：允许清单只放 A 档 License。GPL / AGPL / 无 License 直接红灯。
+[graph]
+targets = ["x86_64-apple-darwin", "aarch64-apple-darwin"]
+
+[advisories]
+version = 2
+# RUSTSEC-2026-0543: chrono 标记为 unmaintained（无 CVE、无修复版）。
+# 本产品仅用 chrono 生成/解析 ISO8601 时间戳（成熟稳定路径），不解析不可信输入格式。
+# 官方推荐迁移 jiff；列入技术债，M4 前若 jiff API 稳定则替换，届时移除本条。
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono 仅用于本地 ISO8601 时间戳生成/解析，无 CVE；jiff 迁移列入 M4 技术债" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "MPL-2.0",
+  "CC0-1.0",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "Unicode-3.0",
+  "CDLA-Permissive-2.0",
+  "LicenseRef-Proprietary",
+]
+# 本工作区自有 crate 为闭源分发（LicenseRef-Proprietary）。
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# workspace path 依赖（protocol = { path = ... }）被误判为 wildcard，显式允许。
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
