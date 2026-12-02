@@ -88,6 +88,8 @@ extension PageHeader where Trailing == EmptyView {
 }
 
 /// 返回胶囊。
+/// v6.28：hover 时箭头轻移 + 描边点亮，并支持 Esc 直接返回 —— 二级页最常用的动作
+/// 不该只靠鼠标精准点到一颗小胶囊上。
 struct BackChip: View {
     let title: String
     let action: () -> Void
@@ -96,16 +98,24 @@ struct BackChip: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: Space.xs) {
-                Icon.back.body(size: 10).foregroundStyle(.secondary)
-                Text(title).font(Type.caption).foregroundStyle(.secondary)
+                Icon.back.body(size: 10)
+                    .foregroundStyle(hot ? Palette.accent : Color.secondary)
+                    .offset(x: hot ? -1.5 : 0)
+                Text(title)
+                    .font(Type.caption)
+                    .foregroundStyle(hot ? Palette.accent : Color.secondary)
             }
             .padding(.horizontal, 9)
             .frame(height: 24)
             .background(Capsule().fill(Color.primary.opacity(hot ? 0.10 : 0.06)))
+            .overlay(Capsule().strokeBorder(hot ? Palette.accent.opacity(0.30) : Color.clear, lineWidth: 1))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .keyboardShortcut(.escape, modifiers: [])
+        .animation(Motion.snap, value: hot)
         .onHover { hot = $0 }
+        .help("返回（Esc）")
     }
 }
 

@@ -74,16 +74,18 @@ struct HubView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(greeting).font(Type.display)
                     // 问候语下面先来一句按时间段变的贴心话，再接诗词。
+                    // 字号层次：贴心话(13.5) > 诗句(12) < 问候语大字。
                     Text(warmLine)
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     // 诗词常驻在问候语下面（不再单独占一张卡）。
-                    // 一行诗比一张卡轻得多，也让页头有「人味」。
+                    // 用宋体（衬线）呈现诗句的「文气」，比黑体更像一行诗。
                     if showPoem, !store.poem.isEmpty {
                         Text(store.poem)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12, design: .serif))
+                            .italic()
+                            .foregroundStyle(.secondary.opacity(0.9))
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -239,13 +241,22 @@ struct HubView: View {
     }
 
     private func widgetView(_ item: HubWidgetItem) -> some View {
-        HubWidgetShell(item: item,
-                       subtitle: subtitle(for: item.kind),
-                       editing: editing,
-                       onOpen: { open(item.kind) },
-                       onCycleSize: { withAnimation(Motion.layout) { layoutStore.cycleSize(item.kind) } },
-                       onRemove: { withAnimation(Motion.layout) { layoutStore.remove(item.kind) } }) {
-            HubWidgetBody(item: item, onGo: onGo)
+        GeometryReader { geo in
+            HubWidgetShell(item: item,
+                           subtitle: subtitle(for: item.kind),
+                           editing: editing,
+                           onOpen: { open(item.kind) },
+                           onCycleSize: { withAnimation(Motion.layout) { layoutStore.cycleSize(item.kind) } },
+                           onRemove: { withAnimation(Motion.layout) { layoutStore.remove(item.kind) } }) {
+                HubWidgetBody(item: item, onGo: onGo)
+            }
+            // 右下角拖拽调宽：拖过的格数即目标跨度，松手落定。
+            .overlay(alignment: .bottomTrailing) {
+                HubResizeHandle(item: item, cardWidth: geo.size.width, gap: layout.gap) { span in
+                    withAnimation(Motion.layout) { layoutStore.setSize(item.kind, span: span) }
+                }
+                .padding(7)
+            }
         }
         .frame(height: item.size.height(compact: layout.isCompact))
         // 换跨度：宽度/高度由行布局动画，这里给卡片本体一个轻微的「落定」弹性。

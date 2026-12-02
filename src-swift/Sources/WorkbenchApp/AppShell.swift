@@ -119,6 +119,11 @@ struct ContentView: View {
                 withAnimation(Motion.snap) { tab = t }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .switchCollabSeg)) { note in
+            if let seg = note.object as? CollabSegment {
+                withAnimation(Motion.soft) { collabSeg = seg }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .openMiniPage)) { note in
             if let p = note.object as? MiniPage {
                 withAnimation(Motion.snap) {
@@ -384,7 +389,9 @@ struct RailView: View {
             )
             .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
             .help("我：\(store.device.name.isEmpty ? "本机" : store.device.name)")
-            .padding(.top, Metric.titlebarInset - 4)
+            // 顶部留白要盖过红绿灯（左上角三点）：三点占窗口顶部 ~26pt，
+            // 之前 42pt 的留白在视觉上贴得太近，再加 10pt 的呼吸空间。
+            .padding(.top, Metric.titlebarInset + 10)
 
             Spacer().frame(height: layout.isCompact ? Space.l : Space.xl)
 

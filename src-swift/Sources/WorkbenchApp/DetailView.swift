@@ -24,10 +24,12 @@ struct ChatWindow: View {
     /// 当前会话对应的 AI（不是 AI 会话就 nil）。
     private var aiProfile: AIProfile? { store.aiProfile(convId: convId) }
 
-    /// AI 会话右上角「AI 设置」：跳到通讯录页，面板在右侧栏打开（不用悬浮弹窗）。
+    /// AI 会话右上角「AI 设置」：跳到通讯录页（设备与智能），面板在右侧栏打开（不用悬浮弹窗）。
+    /// 之前只切了 tab、没切段：collabSeg 停在「会话」时面板永远不出现，看起来就是按钮点不动。
     private func openAISettings() {
         guard let p = aiProfile else { return }
         store.beginAIEdit(p.id)
+        NotificationCenter.default.post(name: .switchCollabSeg, object: CollabSegment.devices)
         NotificationCenter.default.post(name: .switchTab, object: RailTab.collaborate)
     }
     private var isAI: Bool { aiProfile != nil }
@@ -867,6 +869,8 @@ struct ContactsDetail: View {
 
 extension Notification.Name {
     static let openMiniPage = Notification.Name("openMiniPage")
+    /// 切协作页的段（会话/设备）：AI 设置按钮跳通讯录时用它。
+    static let switchCollabSeg = Notification.Name("workbench.collab.seg")
     /// 其他设备改了待办。
     static let todoChangedRemote = Notification.Name("todoChangedRemote")
     /// 收到新文件。

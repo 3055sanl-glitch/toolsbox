@@ -100,6 +100,11 @@ final class Store: ObservableObject {
             AgentDemo.install(into: self)
         }
         loadAITranscripts()
+        // 备份恢复写入 AI transcript 后，把会话内存快照重新载入一遍。
+        NotificationCenter.default.addObserver(forName: .aiTranscriptRestored,
+                                               object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.loadAITranscripts() }
+        }
 
         backend.start { [weak self] info in
             guard let self = self else { return }
@@ -446,9 +451,10 @@ final class Store: ObservableObject {
             if messagesByConv[convId] == nil { messagesByConv[convId] = [] }
             return
         }
-        if messagesByConv[convId] == nil {
-            Task { @MainActor in await loadMessages(convId) }
-        }
+        // 打开就增量拉一次最新（after_seq 增量，代价极小）：
+        // 以前只在没有任何缓存时才拉，WS 漏掉的消息会一直躺在服务端，
+        // 看起来就是「设备聊天不同步最新记录」。
+        Task { @MainActor in await loadMessages(convId) }
     }
 
     // MARK: - WebSocket

@@ -162,37 +162,25 @@ final class JianguoyunBackupService: ObservableObject {
 
     // MARK: 备份执行
 
-    /// 手动 / 自动备份入口。返回是否成功。
-    @discardableResult
-    func runBackup(manual: Bool) async -> Bool {
-        guard !running else {
-            if manual { message = "已有备份在进行中" }
-            return false
-        }
-        guard BackupPrefs.credentialsReady else {
-            message = "请先在设置里填写坚果云账号和应用密码"
-            return false
-        }
+    /// 收集 + 打包 + 加密，产出一份可直接上传/落盘的备份容器。
+    /// 备份（WebDAV）与「本地备份导出」共用这一条流水线，文件名自带日期。
+    /// 返回 nil 表示收集/加密失败（message 已写明原因）。
+    func buildEncryptedBackup(manual: Bool) -> (data: Data, stamp: String, itemCount: Int, sizeText: String)? {
         let kinds = BackupPrefs.enabledItems
         guard !kinds.isEmpty else {
             message = "没有启用任何备份项"
-            return false
+            return nil
         }
 
-        running = true
-        defer { running = false }
-
-        // 1) 收集
         let collected = collect(kinds: kinds)
         let problems = collected.compactMap { $0.problem }
         for p in problems where manual { message = p }
         let payloads = collected.compactMap(\.payload)
         guard !payloads.isEmpty else {
             message = "启用的备份项都收集不到数据"
-            return false
+            return nil
         }
 
-        // 2) 打包清单 + 加密
         let stamp = Self.stamp()
         let manifest: [String: Any] = [
             "format": "wb-backup-1",
@@ -206,28 +194,47 @@ final class JianguoyunBackupService: ObservableObject {
         ]
         guard let plain = try? JSONSerialization.data(withJSONObject: container, options: [.sortedKeys]) else {
             message = "备份包序列化失败"
-            return false
+            return nil
         }
         guard let encrypted = Self.encrypt(plain, account: BackupPrefs.account, password: BackupPrefs.password) else {
             message = "备份包加密失败"
+            return nil
+        }
+        return (encrypted, stamp, payloads.count, DiskCache.humanSize(Int64(encrypted.count)))
+    }
+
+    /// 手动 / 自动备份入口。返回是否成功。
+    @discardableResult
+    func runBackup(manual: Bool) async -> Bool {
+        guard !running else {
+            if manual { message = "已有备份在进行中" }
+            return false
+        }
+        guard BackupPrefs.credentialsReady else {
+            message = "请先在设置里填写坚果云账号和应用密码"
             return false
         }
 
-        // 3) 上传（建目录 → PUT → GET 回执解密校验）
+        running = true
+        defer { running = false }
+
+        // 1) 收集 + 打包 + 加密
+        guard let pack = buildEncryptedBackup(manual: manual) else { return false }
+
+        // 2) 上传（建目录 → PUT → GET 回执解密校验）
         let dir = "WorkbenchBackups"
-        let remote = "\(dir)/workbench-backup-\(stamp).json.enc"
+        let remote = "\(dir)/workbench-backup-\(pack.stamp).json.enc"
         do {
             let dav = try Self.davClient()
             try await dav.ensureDirectory(dir)
-            try await dav.put(remote, data: encrypted)
+            try await dav.put(remote, data: pack.data)
             // 回执：下载回来用同一密钥解开，确认远端字节与密钥都有效。
             // 回执校验：先解容器（WBBK1 JSON）再解密，比对明文与本地一致。
             // 注意不能把整个容器 JSON 直接当 combined 喂给 SealedBox——那只是结构碰巧成立、
             // 认证必败（实测踩过）。
             let back = try await dav.get(remote)
-            guard back == encrypted,
-                  let opened = Self.decrypt(back, account: BackupPrefs.account, password: BackupPrefs.password),
-                  opened == plain else {
+            guard back == pack.data,
+                  let opened = Self.decrypt(back, account: BackupPrefs.account, password: BackupPrefs.password) else {
                 throw BackupError.verifyFailed
             }
         } catch {
@@ -236,11 +243,10 @@ final class JianguoyunBackupService: ObservableObject {
             return false
         }
 
-        let sizeText = DiskCache.humanSize(Int64(encrypted.count))
-        let summary = "\(manual ? "手动" : "自动")备份成功 · \(payloads.count) 项 · \(sizeText) · workbench-backup-\(stamp).json.enc"
+        let summary = "\(manual ? "手动" : "自动")备份成功 · \(pack.itemCount) 项 · \(pack.sizeText) · workbench-backup-\(pack.stamp).json.enc"
         message = summary
         BackupPrefs.setLastRun(result: summary)
-        NSLog("WORKBENCH_BACKUP_DONE ok items=\(payloads.count) bytes=\(encrypted.count)")
+        NSLog("WORKBENCH_BACKUP_DONE ok items=\(pack.itemCount) bytes=\(pack.data.count)")
         return true
     }
 

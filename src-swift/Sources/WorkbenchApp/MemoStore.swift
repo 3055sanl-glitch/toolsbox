@@ -82,6 +82,12 @@ final class MemoStore: ObservableObject {
         persist()
     }
 
+    /// 整表替换（恢复备份·覆盖模式）：备份里的便签整体接管本机。
+    func replaceAll(_ list: [Memo]) {
+        memos = list
+        persist()
+    }
+
     func update(_ memo: Memo) {
         guard let i = memos.firstIndex(where: { $0.id == memo.id }) else { return }
         var next = memo

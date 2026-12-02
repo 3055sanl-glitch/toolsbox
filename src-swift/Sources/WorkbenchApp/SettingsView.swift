@@ -60,6 +60,14 @@ struct SettingsDetail: View {
     /// 恢复结果（成功/失败都写在这里，不用弹窗打断）。
     @State private var restoreMessage = ""
     @State private var restoring = false
+    /// 待二次确认的恢复动作：本地文件 / 坚果云最新。
+    @State private var pendingRestore: PendingRestore?
+    @State private var exporting = false
+
+    enum PendingRestore {
+        case local(URL)
+        case webdavLatest
+    }
     /// 订阅缓存（作品清单 + 封面）占用。
     @State private var feedCacheBytes: Int64 = 0
 
@@ -312,45 +320,7 @@ struct SettingsDetail: View {
         case .data:
             section("坚果云备份") { JianguoyunBackupPanel() }
             RowDivider()
-            section("从备份恢复") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("选一个已下载到本机的 workbench-backup-*.json.enc，恢复其中的**待办**与**便签**。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 10) {
-                        Button {
-                            restoring = true
-                            restoreMessage = ""
-                            Task { @MainActor in
-                                let out = await BackupRestore.pickAndRestore()
-                                restoreMessage = out.message
-                                restoring = false
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if restoring { ProgressView().controlSize(.mini) }
-                                Text(restoring ? "恢复中…" : "选择备份文件…")
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(restoring)
-                        if !restoreMessage.isEmpty {
-                            Text(restoreMessage)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                        Spacer()
-                    }
-                    Text("按标题+日期去重，重复导入不会产生副本；聊天与 AI 记录不在恢复范围（它们以本地日志为准）。")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.vertical, 4)
-            }
+            section("备份导出与恢复") { restoreRows }
             RowDivider()
             section("分类清理缓存") { cacheCategoryRows }
             section("数据目录") {
@@ -975,6 +945,116 @@ struct SettingsDetail: View {
     }
 
     // MARK: 备份
+
+    // MARK: 备份导出与恢复
+
+    private var restoreRows: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("备份文件名自带日期（workbench-backup-年月日-时分秒.json.enc）。恢复是**覆盖式**的：备份里的数据接管本机的待办、便签、AI 配置与订阅数据。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                Button {
+                    restoreMessage = ""
+                    if let url = BackupRestore.pickBackupFile() {
+                        pendingRestore = .local(url)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if restoring { ProgressView().controlSize(.mini) }
+                        Text("本地恢复…")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(restoring)
+
+                Button {
+                    restoreMessage = ""
+                    pendingRestore = .webdavLatest
+                } label: {
+                    HStack(spacing: 6) {
+                        if restoring { ProgressView().controlSize(.mini) }
+                        Text("恢复坚果云最新备份")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(restoring || !BackupPrefs.credentialsReady)
+
+                Button {
+                    restoreMessage = ""
+                    exporting = true
+                    Task { @MainActor in
+                        let out = await BackupRestore.exportLocalBackup()
+                        restoreMessage = out.message
+                        exporting = false
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if exporting { ProgressView().controlSize(.mini) }
+                        Text("导出本地备份")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(exporting)
+                Spacer()
+            }
+
+            if !restoreMessage.isEmpty {
+                Text(restoreMessage)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("聊天记录不在恢复范围：消息的事实源在本机服务数据库，POST 导入会向全屋设备重新广播一遍。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 4)
+        // 恢复的二次确认：覆盖会清掉本机现有数据，必须明确点过一次「覆盖恢复」才执行。
+        .confirmationDialog(confirmTitle,
+                            isPresented: Binding(get: { pendingRestore != nil },
+                                                 set: { if !$0 { pendingRestore = nil } }),
+                            titleVisibility: .visible) {
+            Button("覆盖恢复（不可撤销）", role: .destructive) { runPendingRestore() }
+            Button("取消", role: .cancel) { pendingRestore = nil }
+        } message: {
+            Text(confirmMessage)
+        }
+    }
+
+    private var confirmTitle: String {
+        switch pendingRestore {
+        case .webdavLatest: return "恢复坚果云上的最新备份？"
+        case .local(let url): return "恢复「\(url.lastPathComponent)」？"
+        case nil: return ""
+        }
+    }
+
+    private var confirmMessage: String {
+        "恢复将以备份包内容**覆盖**本机现有数据：待办先清空再重建、便签与 AI 配置整体接管、订阅数据替换。聊天记录不受影响。此操作不可撤销。"
+    }
+
+    private func runPendingRestore() {
+        guard let pending = pendingRestore else { return }
+        restoring = true
+        Task { @MainActor in
+            let out: BackupRestore.Outcome
+            switch pending {
+            case .local(let url): out = await BackupRestore.restore(from: url, replace: true)
+            case .webdavLatest: out = await BackupRestore.restoreLatestFromWebDAV(replace: true)
+            }
+            restoreMessage = out.message
+            restoring = false
+            pendingRestore = nil
+        }
+    }
 
     // MARK: 加密
 

@@ -247,6 +247,16 @@ final class HubLayoutStore: ObservableObject {
         save()
     }
 
+    /// 右下角拖拽手柄落定：直接指定跨度（1~4）。
+    func setSize(_ kind: HubWidgetKind, span: Int) {
+        guard let target = HubWidgetSize.allCases.first(where: { $0.span == max(1, min(4, span)) }),
+              let i = items.firstIndex(where: { $0.kind == kind }),
+              kind.allowedSizes.contains(target) else { return }
+        guard items[i].size != target else { return }
+        items[i].size = target
+        save()
+    }
+
     func move(_ kind: HubWidgetKind, by delta: Int) {
         guard let i = items.firstIndex(where: { $0.kind == kind }) else { return }
         let j = i + delta
@@ -402,8 +412,9 @@ struct HubWidgetShell<Content: View>: View {
                 .padding(9)
             }
         }
-        .overlay(alignment: .bottomTrailing) {
+        .overlay(alignment: .bottomLeading) {
             if editing {
+                // 前移/后移放在左下角：右下角留给「拖角调宽」手柄。
                 HStack(spacing: 3) {
                     dragHandle(symbol: .chevronDown, help: "后移") {
                         NotificationCenter.default.post(name: .hubMoveWidget, object: (item.kind, 1))
@@ -709,18 +720,18 @@ struct HubWidgetBody: View {
     // MARK: 本机资源
 
     private var systemBody: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        // 三条占用条**始终完整显示**（CPU / 内存 / 磁盘）：
+        // 之前小卡会藏掉磁盘行，看起来像「内容被截断」；实际三行都放得下。
+        VStack(alignment: .leading, spacing: 7) {
             MeterBar(label: "CPU", value: monitor.cpu,
                      text: "\(Int((min(max(monitor.cpu, 0), 1)) * 100))%",
                      tint: Palette.accent, height: 4)
             MeterBar(label: "内存",
                      value: monitor.memoryTotal == 0 ? 0 : Double(monitor.memoryUsed) / Double(monitor.memoryTotal),
                      text: monitor.memoryText, tint: Palette.violet, height: 4)
-            if !square || tall {
-                MeterBar(label: "磁盘",
-                         value: monitor.diskTotal == 0 ? 0 : Double(monitor.diskUsed) / Double(monitor.diskTotal),
-                         text: monitor.diskText, tint: Palette.mint, height: 4)
-            }
+            MeterBar(label: "磁盘",
+                     value: monitor.diskTotal == 0 ? 0 : Double(monitor.diskUsed) / Double(monitor.diskTotal),
+                     text: monitor.diskText, tint: Palette.mint, height: 4)
             Spacer(minLength: 0)
             HStack(spacing: 5) {
                 Text("\(monitor.cores) 核")
@@ -929,6 +940,83 @@ struct HubWidgetBody: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - 右下角调整大小手柄
+
+/// 卡片右下角的「拖角调宽」手柄：横向拖动，每滑过一格单位宽度跨度 +1 / -1。
+/// 拖动基准取**按下那一刻**的卡宽，避免拖动过程中卡片变宽把手柄自己的参照物改掉。
+struct HubResizeHandle: View {
+    let item: HubWidgetItem
+    let cardWidth: CGFloat
+    let gap: CGFloat
+    var onCommit: (Int) -> Void
+
+    @State private var dragging = false
+    @State private var dragStartWidth: CGFloat = 0
+    @State private var previewSpan = 0
+
+    private var baseUnit: CGFloat {
+        let span = max(item.size.span, 1)
+        return max((dragStartWidth + gap) / CGFloat(span), 44)
+    }
+
+    var body: some View {
+        ZStack {
+            // 三道斜杠的「可抓握」纹理。
+            Path { p in
+                for i in 0..<3 {
+                    let off = CGFloat(i) * 3.5
+                    p.move(to: CGPoint(x: 10 - off, y: 10))
+                    p.addLine(to: CGPoint(x: 10, y: 10 - off))
+                }
+            }
+            .stroke(Color.secondary.opacity(dragging ? 0.9 : 0.5),
+                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+            .frame(width: 11, height: 11)
+        }
+        .padding(4)
+        .background(Circle().fill(Color.primary.opacity(dragging ? 0.10 : 0.05)))
+        .contentShape(Circle())
+        .opacity(dragging ? 1 : 0.55)
+        .gesture(
+            DragGesture(minimumDistance: 4)
+                .onChanged { v in
+                    if !dragging {
+                        dragging = true
+                        dragStartWidth = cardWidth
+                        previewSpan = item.size.span
+                    }
+                    let delta = Int((v.translation.width / baseUnit).rounded())
+                    previewSpan = max(1, min(4, item.size.span + delta))
+                }
+                .onEnded { _ in
+                    if previewSpan != item.size.span { onCommit(previewSpan) }
+                    dragging = false
+                    previewSpan = 0
+                }
+        )
+        .overlay(alignment: .trailing) {
+            if dragging {
+                Text(label(previewSpan))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(item.kind.tint.opacity(0.9)))
+                    .fixedSize()
+                    .offset(x: 26, y: -18)
+                    .transition(.opacity)
+                    .animation(Motion.soft, value: dragging)
+            }
+        }
+        .animation(Motion.soft, value: dragging)
+        .help("拖动调整宽度：一格 → 整行")
+    }
+
+    private func label(_ span: Int) -> String {
+        ["", "一格", "两格", "三格", "整行"][max(1, min(4, span))]
     }
 }
 
