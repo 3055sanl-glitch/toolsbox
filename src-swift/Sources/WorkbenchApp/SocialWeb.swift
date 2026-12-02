@@ -364,14 +364,46 @@ final class XhsWeb: NSObject {
         var desc: String
     }
 
+    /// 从笔记链接里取 note_id：`/explore/<id>`、`/discovery/item/<id>`、`/item/<id>`。
+    /// 取不到返回 nil —— 这时宁可不开详情页，也不要靠「state 里第一条」瞎猜。
+    static func noteId(in url: String) -> String? {
+        let patterns = ["/explore/([0-9a-zA-Z]+)", "/discovery/item/([0-9a-zA-Z]+)", "/item/([0-9a-zA-Z]+)"]
+        for p in patterns {
+            if let re = try? NSRegularExpression(pattern: p),
+               let m = re.firstMatch(in: url, range: NSRange(url.startIndex..., in: url)),
+               let r = Range(m.range(at: 1), in: url) {
+                return String(url[r])
+            }
+        }
+        // 少数分享链接把 id 放在 query 里：?noteId=xxx / ?note_id=xxx
+        if let comps = URLComponents(string: url) {
+            for key in ["noteId", "note_id", "noteid"] {
+                if let v = comps.queryItems?.first(where: { $0.name == key })?.value, !v.isEmpty {
+                    return v
+                }
+            }
+        }
+        return nil
+    }
+
     /// 页面内解析：三路兜底，从快到慢 ——
     /// 1. `__INITIAL_STATE__.note.noteDetailMap`：SSR 首屏就带全套图，不用等 XHR，最快；
     /// 2. 拦到的 `/api/sns/web/v1/feed` 响应（带签名，字段最全）；
     /// 3. DOM 轮播图 + `<video>`（接口被风控时最后的活路）。
+    ///
+    /// **必须按 note_id 精确匹配**：详情页的 state 里经常同时躺着好几篇笔记
+    /// （当前这篇 + 推荐 / 上一次浏览的缓存），旧实现直接取 `Object.keys(map)[0]`，
+    /// 于是「标题是 A、图是 B」—— 小红书最常见的串帖现象就是这么来的。
     private static let extractNote = #"""
     (function(){
-      var out = { imgs: [], live: [], v: '', t: '', d: '' };
+      var out = { imgs: [], live: [], v: '', t: '', d: '', nid: '' };
+      var want = __WANT__;
       function best(u){ return String(u || '').replace(/^http:\/\//, 'https://'); }
+      function idOf(v){
+        v = v || {};
+        var n = v.note || v.note_card || v.noteCard || v;
+        return String(n.note_id || n.noteId || n.id || v.note_id || '');
+      }
       function pickInfo(list){
         var u = '';
         for (var i = 0; i < (list || []).length; i++) {
@@ -419,28 +451,43 @@ final class XhsWeb: NSObject {
           }
         }
       }
-      // ① SSR
+      // ① SSR —— 只认 note_id 对得上的那条
       try {
         var nt = (window.__INITIAL_STATE__ || {}).note || {};
         var map = nt.noteDetailMap || nt.note_detail_map || {};
         var keys = Object.keys(map);
-        for (var k = 0; k < keys.length && !out.imgs.length; k++) {
-          absorb((map[keys[k]] || {}).note || (map[keys[k]] || {}).note_card);
+        var picked = null;
+        for (var k = 0; k < keys.length; k++) {
+          var v = map[keys[k]] || {};
+          if (want) {
+            if (idOf(v) === want || keys[k] === want) { picked = v; break; }
+          } else if (keys.length === 1) {
+            // 拿不到 note_id 时才允许「只有一条就用它」这种保守退化
+            picked = v;
+          }
         }
+        if (picked) { out.nid = idOf(picked); absorb(picked.note || picked.note_card || picked.noteCard); }
       } catch (e) {}
-      // ② 拦截到的详情接口
+      // ② 拦截到的详情接口 —— 同样按 id 过滤（items 里常混着推荐位）
       try {
         var raw = window.__wbXhs && window.__wbXhs.feed;
         if (raw && !out.imgs.length) {
           var items = ((JSON.parse(raw).data || {}).items) || [];
           for (var j = 0; j < items.length; j++) {
-            absorb(items[j].note_card || items[j].noteCard);
+            var it = items[j] || {};
+            if (want) {
+              var iid = String(it.id || idOf(it.note_card || it.noteCard || {}) || '');
+              if (iid !== want) continue;
+            }
+            out.nid = String(it.id || idOf(it.note_card || it.noteCard || {}) || '');
+            absorb(it.note_card || it.noteCard || it);
             if (out.imgs.length) break;
           }
         }
       } catch (e) {}
-      // ③ DOM
-      if (!out.imgs.length) {
+      // ③ DOM —— 只有当前页确实在展示**这一篇**时才用
+      //    （地址栏里还带着这个 note_id，说明没被重定向去首页 / 别的笔记）
+      if (!out.imgs.length && (!want || location.href.indexOf(want) >= 0)) {
         try {
           var list = document.querySelectorAll('.note-slider img, .media-container img, .note-detail img, .swiper-slide img');
           for (var q = 0; q < list.length; q++) {
@@ -451,7 +498,7 @@ final class XhsWeb: NSObject {
           }
         } catch (e) {}
       }
-      if (!out.v) {
+      if (!out.v && (!want || location.href.indexOf(want) >= 0)) {
         try {
           var vd = document.querySelector('video');
           var vs = vd ? (vd.getAttribute('src') || (vd.querySelector('source') || {}).src || '') : '';
@@ -470,6 +517,19 @@ final class XhsWeb: NSObject {
         let v: String
         let t: String
         let d: String
+        /// 页面实际给出的是哪一篇（用于最后一道「不是这篇就丢弃」的闸门）。
+        let nid: String?
+    }
+
+    /// 把 note_id 以 JS 字面量形式塞进解析脚本；取不到 id 时给 `null`（退化为保守模式）。
+    static func extractScript(noteId: String?) -> String {
+        var literal = "null"
+        if let noteId, !noteId.isEmpty,
+           let data = try? JSONEncoder().encode(noteId),
+           let quoted = String(data: data, encoding: .utf8) {
+            literal = quoted
+        }
+        return extractNote.replacingOccurrences(of: "__WANT__", with: literal)
     }
 
     /// 读一篇笔记的完整内容（整组图片 / 动图 / 视频直链 / 标题正文）。
@@ -487,6 +547,10 @@ final class XhsWeb: NSObject {
         }
         guard let url = URL(string: raw) else { return nil }
 
+        // 期望的 note_id：解析脚本按它挑，挑不到就宁可不返回（绝不张冠李戴）。
+        let want = Self.noteId(in: raw)
+        let script = Self.extractScript(noteId: want)
+
         await detailGate.lock()
         defer { Task { await detailGate.unlock() } }
 
@@ -502,9 +566,13 @@ final class XhsWeb: NSObject {
                now.contains("captcha") || now.contains("website-login") {
                 break
             }
-            guard let json = await view.evaluateJavaScriptAsync(Self.extractNote),
+            guard let json = await view.evaluateJavaScriptAsync(script),
                   let data = json.data(using: .utf8),
                   let d = try? JSONDecoder().decode(RawNoteDetail.self, from: data) else { continue }
+            // 地址栏已经飘走（被重定向去首页/别的笔记）→ 这一轮的数据不可信。
+            if let want, let now = view.url?.absoluteString, !now.contains(want) { continue }
+            // 解析脚本认领的 note_id 也必须对得上：双重校验，宁可返回空也不张冠李戴。
+            if let want, let got = d.nid, !got.isEmpty, got != want { continue }
             if !d.imgs.isEmpty || !d.v.isEmpty {
                 let imgs = d.imgs.compactMap { FeedURL.normalized($0) }
                 let rawLive = d.live ?? []
@@ -512,6 +580,7 @@ final class XhsWeb: NSObject {
                     guard i < rawLive.count, !rawLive[i].isEmpty else { return nil }
                     return FeedURL.normalized(rawLive[i])
                 }
+                guard !imgs.isEmpty || !d.v.isEmpty else { continue }
                 let detail = NoteDetail(images: imgs,
                                         live: live,
                                         videoURL: FeedURL.normalized(d.v.isEmpty ? nil : d.v),

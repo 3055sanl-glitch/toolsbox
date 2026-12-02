@@ -14,7 +14,7 @@ for arg in "$@"; do
 done
 
 APP_NAME="个人工作台"
-VERSION="0.6.25"
+VERSION="0.6.26"
 APP="$ROOT/dist/$APP_NAME.app"
 CONTENTS="$APP/Contents"
 MACOS="$CONTENTS/MacOS"
@@ -74,6 +74,11 @@ cp -R "$ALMANAC_SRC" "$RESOURCES/almanac"
 cp -R "$AVATARS_SRC" "$RESOURCES/avatars"
 if [ -f "$ROOT/assets/china-places.json" ]; then
   cp "$ROOT/assets/china-places.json" "$RESOURCES/china-places.json"
+fi
+# 一起看的服务端部署包（Dockerfile / systemd / Caddy / README），随 App 一起带走，
+# 在「一起看 → 服务」里可以一键导出到下载目录。
+if [ -d "$ROOT/deploy/watch-server" ]; then
+  cp -R "$ROOT/deploy/watch-server" "$RESOURCES/watch-server-deploy"
 fi
 cp "$ICNS" "$RESOURCES/AppIcon.icns"
 

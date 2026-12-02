@@ -12,8 +12,8 @@ enum HubDestination {
 //
 // - 首页不再写死四张卡，而是一组可增删、可换尺寸、可拖动排序的小组件；
 // - 每个小组件都是一块功能的「窗口」：待办、订阅、便签、局域网、资源、天气、
-//   黄历、诗词、快捷入口、曲线、一起看、传文件、AI；诗词与日期/黄历/天气从
-//   「协作」搬到了这里（协作只做聊天）；
+//   黄历、快捷入口、曲线、一起看、传文件、AI；诗词固定在页头问候语下面，
+//   日期/黄历/天气从「协作」搬到了这里（协作只做聊天）；
 // - 布局落 UserDefaults，首次给一套默认排版，随时可以恢复默认。
 
 struct HubView: View {
@@ -26,6 +26,7 @@ struct HubView: View {
     var onGo: (HubDestination) -> Void
 
     @State private var todos: [TodoItem] = TodoCache.items
+    @AppStorage("ui.showPoem") private var showPoem = true
     @State private var editing = false
     @State private var picking = false
 
@@ -70,7 +71,18 @@ struct HubView: View {
     private var header: some View {
         HStack(alignment: .top, spacing: Space.xl) {
             VStack(alignment: .leading, spacing: Space.m) {
-                Text(greeting).font(Type.display)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(greeting).font(Type.display)
+                    // 诗词常驻在问候语下面（不再单独占一张卡）。
+                    // 一行诗比一张卡轻得多，也让页头有「人味」。
+                    if showPoem, !store.poem.isEmpty {
+                        Text(store.poem)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 HStack(spacing: Space.s) {
                     summaryPill
                     if !overdue.isEmpty {
@@ -241,7 +253,7 @@ struct HubView: View {
         case .device: return store.otherPeers.isEmpty ? "只看到本机" : "\(store.otherPeers.count) 台在线"
         case .system: return "\(monitor.cores) 核"
         case .memo: return MemoStore.shared.memos.isEmpty ? "" : "\(MemoStore.shared.memos.count) 张"
-        case .weather: return store.weatherNow?.place ?? ""
+        case .weather: return ""
         case .monitor: return "近 90 秒"
         case .ai: return store.aiProfiles.isEmpty ? "" : "\(store.aiProfiles.count) 个"
         default: return ""
@@ -259,7 +271,7 @@ struct HubView: View {
         case .watch: onGo(.watch)
         case .transfer: onGo(.transfer)
         case .weather: store.requestedTab = .settings
-        case .almanac, .poem, .quick:
+        case .almanac, .quick:
             break   // 本身就是内容，不跳转
         }
     }
@@ -415,12 +427,12 @@ struct HubRow<Content: View>: View {
     }
 
     private var row: some View {
-        HStack(spacing: Space.m) { content() }
-            .padding(.horizontal, Space.m)
-            .frame(height: Metric.rowCompact)
+        HStack(spacing: 8) { content() }
+            .padding(.horizontal, 8)
+            .frame(height: 31)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: Radius.chip, style: .continuous)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(hot ? Color.primary.opacity(0.05) : Color.clear)
             )
             .contentShape(Rectangle())

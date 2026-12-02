@@ -319,10 +319,8 @@ struct Layout: Equatable {
     var isCompact: Bool { windowWidth < 1080 }
     var isWide: Bool { windowWidth >= 1440 }
 
-    var railWidth: CGFloat {
-        if isCompact { return 64 }
-        return isWide ? 200 : 184
-    }
+    /// 侧栏固定为「纯图标竖列」：图标比文字省 2/3 宽度，正文能多放一列卡片。
+    var railWidth: CGFloat { isCompact ? 56 : 64 }
 
     var listWidth: CGFloat {
         if isCompact { return 248 }

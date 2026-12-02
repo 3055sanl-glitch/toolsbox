@@ -1,0 +1,27 @@
+[Unit]
+Description=Workbench 一起看房间服务
+Documentation=file:///opt/workbench/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 用独立低权限用户跑；数据落在它的家目录下的 Workbench/
+User=workbench
+Group=workbench
+Environment=HOME=/var/lib/workbench
+Environment=WORKBENCH_PORT=8787
+Environment=RUST_LOG=info
+ExecStart=/opt/workbench/workbench-server
+Restart=on-failure
+RestartSec=2
+# 收紧权限：只读系统、私有 /tmp、不给提权
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/workbench
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

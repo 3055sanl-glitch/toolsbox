@@ -80,9 +80,7 @@ struct SettingsDetail: View {
     @AppStorage("chat.pass") private var passphrase = ""
 
     // 显示偏好
-    @AppStorage("ui.showWeather") private var showWeather = true
     @AppStorage("ui.showPoem") private var showPoem = true
-    @AppStorage("ui.showDate") private var showDate = true
 
     // 定位
     @State private var placePickerOpen = false
@@ -176,17 +174,24 @@ struct SettingsDetail: View {
                 }
                 .padding(.vertical, 4)
                 RowDivider()
-                toggleRow("显示天气",
-                          "中枢的天气小组件显示当前城市与温度。",
-                          $showWeather)
-                RowDivider()
                 toggleRow("显示诗句",
-                          "中枢的诗词小组件显示本次启动随机抽的一句古诗词。",
+                          "中枢页头问候语下面显示本次启动随机抽的一句古诗词。",
                           $showPoem)
                 RowDivider()
-                toggleRow("显示日期",
-                          "中枢的日期小组件显示今天日期，点开可看农历与今日宜忌。",
-                          $showDate)
+                HStack(spacing: 11) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("天气与日期黄历").font(.system(size: 12.5, weight: .medium))
+                        Text("这两个是中枢小组件：首页右上角「编辑」里可换尺寸、移除或重新添加。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Text("中枢")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.vertical, 4)
             }
 
             section("功能设置") {

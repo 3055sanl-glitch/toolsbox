@@ -139,6 +139,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // 验收用：--watch-export 把一起看的服务端部署包导出到下载目录（核对打包是否完整）。
+        if LaunchConfig.flag("watch-export") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                do {
+                    let url = try WatchDeploy.export()
+                    let n = (try? FileManager.default.contentsOfDirectory(atPath: url.path).count) ?? 0
+                    print("WATCH_EXPORT \(url.path) files=\(n)")
+                } catch {
+                    print("WATCH_EXPORT failed \(error.localizedDescription)")
+                }
+                exit(0)
+            }
+        }
+
+        // 验收用：--watch-export 把一起看的服务端部署包导出到下载目录（核对打包是否完整）。
+        if LaunchConfig.flag("watch-export") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                do {
+                    let url = try WatchDeploy.export()
+                    let n = (try? FileManager.default.contentsOfDirectory(atPath: url.path).count) ?? 0
+                    print("WATCH_EXPORT \(url.path) files=\(n)")
+                } catch {
+                    print("WATCH_EXPORT failed \(error.localizedDescription)")
+                }
+                exit(0)
+            }
+        }
+
+        // 验收用：--xhs-note=<笔记链接> 直接跑一次详情解析，把结果打到 stdout 后退出。
+        // 用来确认「标题是 A、图是 B」的串帖问题真的修好了（不需要手点 UI）。
+        if let link = LaunchConfig.value("xhs-note"), !link.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                Task { @MainActor in
+                    let detail = await XhsWeb.shared.noteDetail(url: link)
+                    let fromLink = XhsWeb.noteId(in: link) ?? "-"
+                    if let d = detail {
+                        print("XHS_NOTE id=\(fromLink) title=\(d.title) imgs=\(d.images.count) live=\(d.live.compactMap { $0 }.count) video=\(d.videoURL ?? "-")")
+                    } else {
+                        print("XHS_NOTE id=\(fromLink) nil（没取到，或页面不是这一篇）")
+                    }
+                    exit(0)
+                }
+            }
+        }
+
         // 验收用：--watch-test=房间码 --watch-host=127.0.0.1:8787 [--watch-video=URL]
         // 无 UI 地跑一遍客户端加入房间链路，把状态打到 stderr，便于脚本核对。
         if let code = LaunchConfig.value("watch-test") {

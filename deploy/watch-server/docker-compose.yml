@@ -1,0 +1,26 @@
+# 在本目录执行：docker compose up -d --build
+services:
+  watch:
+    build:
+      # 上下文必须是仓库根目录
+      context: ../..
+      dockerfile: deploy/watch-server/Dockerfile
+    image: workbench-watch:latest
+    container_name: workbench-watch
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      WORKBENCH_PORT: "8787"
+      RUST_LOG: "info"
+    volumes:
+      - watch-data:/root/Workbench
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8787 && echo -e 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q 200"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  watch-data:

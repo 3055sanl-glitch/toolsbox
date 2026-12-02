@@ -77,6 +77,19 @@ final class BackendService {
         }
     }
 
+    /// 再拉一次服务（「一起看 → 开启服务」用）。
+    ///
+    /// 与 `start` 的区别：允许在首次启动失败/退出之后重来，会重置 READY 标志；
+    /// 已经有一个实例在跑时直接复用，不重复起进程。
+    func ensure(completion: @escaping (Bool) -> Void) {
+        if let p = process, p.isRunning, readySeen {
+            completion(true)
+            return
+        }
+        readySeen = false
+        start { info in completion(info.port > 0) }
+    }
+
     /// 探测 8787 是否已有本 App 的实例在跑。
     private func probeExisting() -> Bool {
         let sem = DispatchSemaphore(value: 0)

@@ -28,8 +28,9 @@ enum HubWidgetSize: String, Codable, CaseIterable, Identifiable {
 
     func height(compact: Bool) -> CGFloat {
         switch self {
-        case .square, .wide: return compact ? 138 : 152
-        case .tall: return compact ? 290 : 322
+        case .square: return compact ? 150 : 160
+        case .wide: return compact ? 138 : 148
+        case .tall: return compact ? 296 : 330
         }
     }
 
@@ -46,7 +47,7 @@ enum HubWidgetSize: String, Codable, CaseIterable, Identifiable {
 /// 可添加的小组件种类。新增一个功能只要在这里加一个 case。
 enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
     case todo, feeds, memo, device, system
-    case weather, almanac, poem
+    case weather, almanac
     case quick, monitor, watch, transfer, ai
 
     var id: String { rawValue }
@@ -60,7 +61,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .system: return "本机"
         case .weather: return "天气"
         case .almanac: return "日期与黄历"
-        case .poem: return "诗词"
         case .quick: return "快捷入口"
         case .monitor: return "实时曲线"
         case .watch: return "一起看"
@@ -78,7 +78,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .system: return "CPU / 内存 / 磁盘占用"
         case .weather: return "当前城市与温度"
         case .almanac: return "今天的农历、宜与忌"
-        case .poem: return "每次启动随机一句古诗词"
         case .quick: return "新建待办、写便签、传文件、一起看"
         case .monitor: return "近 90 秒曲线 + 每核占用"
         case .watch: return "局域网同看视频的房间状态"
@@ -96,7 +95,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .system: return .cpu
         case .weather: return .weather
         case .almanac: return .almanac
-        case .poem: return .book
         case .quick: return .grid
         case .monitor: return .sparkles
         case .watch: return .play
@@ -114,7 +112,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .system: return Palette.info
         case .weather: return Palette.warn
         case .almanac: return Palette.accent
-        case .poem: return Palette.accent
         case .quick: return Palette.accent
         case .monitor: return Palette.info
         case .watch: return Palette.accent
@@ -137,7 +134,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .weather, .almanac, .watch, .transfer: return [.square, .wide]
         case .monitor: return [.tall, .wide]
-        case .poem: return [.square, .wide, .tall]
         default: return [.square, .wide, .tall]
         }
     }
@@ -173,12 +169,31 @@ final class HubLayoutStore: ObservableObject {
 
     private init() {
         customized = defaults.bool(forKey: customKey)
-        if let data = defaults.data(forKey: key),
-           let saved = try? JSONDecoder().decode([HubWidgetItem].self, from: data),
-           !saved.isEmpty {
-            items = saved
-        } else {
-            items = Self.defaultLayout
+        if let data = defaults.data(forKey: key), !data.isEmpty {
+            let saved = Self.decode(data)
+            if !saved.isEmpty {
+                items = saved
+                return
+            }
+        }
+        items = Self.defaultLayout
+    }
+
+    /// 宽松解码：某个小组件被下架（比如早期的「诗词」）时，
+    /// 只跳过那一条，其余布局照旧 —— 不能让整份布局因为一个枚举值不认识就回退默认。
+    private struct RawItem: Decodable {
+        let kind: String
+        let size: String?
+    }
+
+    nonisolated static func decode(_ data: Data) -> [HubWidgetItem] {
+        guard let raws = try? JSONDecoder().decode([RawItem].self, from: data) else { return [] }
+        var seen = Set<HubWidgetKind>()
+        return raws.compactMap { raw in
+            guard let kind = HubWidgetKind(rawValue: raw.kind), !seen.contains(kind) else { return nil }
+            seen.insert(kind)
+            let wanted = raw.size.flatMap(HubWidgetSize.init(rawValue:)) ?? kind.defaultSize
+            return HubWidgetItem(kind, kind.allowedSizes.contains(wanted) ? wanted : kind.defaultSize)
         }
     }
 
@@ -192,7 +207,6 @@ final class HubLayoutStore: ObservableObject {
             HubWidgetItem(.memo, .wide),
             HubWidgetItem(.device, .square),
             HubWidgetItem(.system, .square),
-            HubWidgetItem(.poem, .wide),
             HubWidgetItem(.quick, .wide)
         ]
     }
@@ -305,7 +319,11 @@ enum HubRowPlan: Identifiable {
 
 // MARK: - 卡片外壳
 
-/// 所有小组件共用的外壳：标题行 + 内容区，编辑态多两个按钮。
+/// 所有小组件共用的外壳。
+///
+/// 视觉上刻意做得「像一块实体卡」而不是「一个带边框的容器」：
+/// 白色（深色下抬两层）底 + 从左上向右下扩散的一层极淡品牌色，
+/// 顶边一道高光、四周一圈 1px 描边、底下一点柔和投影 —— 这三层叠起来才有厚度。
 struct HubWidgetShell<Content: View>: View {
     let item: HubWidgetItem
     var subtitle: String?
@@ -318,23 +336,26 @@ struct HubWidgetShell<Content: View>: View {
     @State private var hot = false
     @Environment(\.colorScheme) private var scheme
 
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.m) {
+        VStack(alignment: .leading, spacing: 0) {
             header
             content()
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.top, Space.m)
         }
-        .padding(Space.l)
+        .padding(.horizontal, 15)
+        .padding(.top, 13)
+        .padding(.bottom, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: Radius.tile, style: .continuous)
-                .fill(Palette.raised(scheme))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Radius.tile, style: .continuous)
-                .strokeBorder(editing ? item.kind.tint.opacity(0.45) : Palette.cardStroke,
-                              lineWidth: editing ? 1.4 : 1)
-        )
+        .background(surface)
+        .overlay(border)
+        .shadow(color: Color.black.opacity(scheme == .dark ? (hot ? 0.38 : 0.26)
+                                                          : (hot ? 0.10 : 0.055)),
+                radius: hot ? 13 : 8, y: hot ? 5 : 3)
         .overlay(alignment: .topTrailing) {
             if editing {
                 HStack(spacing: 4) {
@@ -359,7 +380,7 @@ struct HubWidgetShell<Content: View>: View {
                     .buttonStyle(.plain)
                     .help("移除这个小组件")
                 }
-                .padding(7)
+                .padding(9)
             }
         }
         .overlay(alignment: .bottomTrailing) {
@@ -372,18 +393,46 @@ struct HubWidgetShell<Content: View>: View {
                         NotificationCenter.default.post(name: .hubMoveWidget, object: (item.kind, -1))
                     }
                 }
-                .padding(7)
+                .padding(9)
             }
         }
-        .contentShape(RoundedRectangle(cornerRadius: Radius.tile, style: .continuous))
-        .onHover { hot = $0 }
+        .contentShape(shape)
+        .onHover { inside in
+            withAnimation(Motion.soft) { hot = inside }
+        }
         .onTapGesture {
             // 编辑态点整卡不跳转：那时用户想调整布局，误跳走很烦。
             guard !editing, let onOpen else { return }
             onOpen()
         }
-        .scaleEffect(hot && !editing ? 1.004 : 1)
+        .scaleEffect(hot && !editing ? 1.006 : 1)
         .animation(Motion.snap, value: hot)
+    }
+
+    // MARK: 表面三层
+
+    private var surface: some View {
+        ZStack {
+            shape.fill(scheme == .dark ? Palette.raised(scheme) : Color.white)
+            // 品牌色只染左上角，浓度低到「几乎看不出颜色，但看得出有光」。
+            shape.fill(
+                LinearGradient(colors: [item.kind.tint.opacity(scheme == .dark ? 0.13 : 0.055), .clear],
+                               startPoint: .topLeading,
+                               endPoint: .center)
+            )
+        }
+    }
+
+    private var border: some View {
+        shape.strokeBorder(
+            editing
+                ? AnyShapeStyle(item.kind.tint.opacity(hot ? 0.65 : 0.45))
+                : AnyShapeStyle(LinearGradient(
+                    colors: [Color.white.opacity(scheme == .dark ? 0.07 : 0.95),
+                             Color.primary.opacity(0.07)],
+                    startPoint: .top, endPoint: .bottom)),
+            lineWidth: editing ? 1.4 : 1
+        )
     }
 
     private func dragHandle(symbol: Icon, help: String, flipped: Bool = false, run: @escaping () -> Void) -> some View {
@@ -399,27 +448,30 @@ struct HubWidgetShell<Content: View>: View {
     }
 
     private var header: some View {
-        HStack(spacing: Space.s) {
-            ZStack {
-                RoundedRectangle(cornerRadius: Radius.chip, style: .continuous)
-                    .fill(item.kind.tint.opacity(0.13))
-                item.kind.icon.body(size: 11).foregroundStyle(item.kind.tint)
-            }
-            .frame(width: 22, height: 22)
+        HStack(spacing: 6) {
+            item.kind.icon.body(size: 11.5)
+                .foregroundStyle(item.kind.tint)
+                .frame(width: 14)
 
-            Text(item.kind.title).font(Type.subheading)
+            Text(item.kind.title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
-                    .font(Type.caption)
+                    .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
-            Spacer(minLength: 0)
             if let onOpen, !editing {
-                Icon.chevron.body(size: 9).foregroundStyle(.quaternary)
+                Icon.chevron.body(size: 9)
+                    .foregroundStyle(hot ? Palette.accent : Color.primary.opacity(0.16))
                     .onTapGesture(perform: onOpen)
             }
         }
+        .frame(height: 18)
     }
 }
 
@@ -486,7 +538,6 @@ struct HubWidgetBody: View {
             case .system: systemBody
             case .weather: weatherBody
             case .almanac: AlmanacWidgetBody(square: square)
-            case .poem: poemBody
             case .quick: quickBody
             case .monitor: monitorBody
             case .watch: watchBody
@@ -523,6 +574,7 @@ struct HubWidgetBody: View {
                             }
                         }
                     }
+                    Spacer(minLength: 0)
                     if list.count > (tall ? 6 : 3) {
                         Text("还有 \(list.count - (tall ? 6 : 3)) 项")
                             .font(Type.caption)
@@ -577,6 +629,7 @@ struct HubWidgetBody: View {
             if list.isEmpty {
                 HubEmpty(title: "还没有便签", detail: "随手记一句，留在本机。",
                          action: ("写一张", { onGo(.memo) }))
+                    .frame(maxHeight: .infinity, alignment: .center)
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(list.prefix(tall ? 6 : 3))) { memo in
@@ -636,24 +689,34 @@ struct HubWidgetBody: View {
     // MARK: 本机资源
 
     private var systemBody: some View {
-        VStack(spacing: square ? Space.s : Space.m) {
+        VStack(alignment: .leading, spacing: 9) {
             MeterBar(label: "CPU", value: monitor.cpu,
-                     text: "\(Int((min(max(monitor.cpu, 0), 1)) * 100))%")
+                     text: "\(Int((min(max(monitor.cpu, 0), 1)) * 100))%",
+                     tint: Palette.accent, height: 4)
             MeterBar(label: "内存",
                      value: monitor.memoryTotal == 0 ? 0 : Double(monitor.memoryUsed) / Double(monitor.memoryTotal),
-                     text: monitor.memoryText)
-            if !square {
+                     text: monitor.memoryText, tint: Palette.violet, height: 4)
+            if !square || tall {
                 MeterBar(label: "磁盘",
                          value: monitor.diskTotal == 0 ? 0 : Double(monitor.diskUsed) / Double(monitor.diskTotal),
-                         text: monitor.diskText)
+                         text: monitor.diskText, tint: Palette.mint, height: 4)
             }
-            if tall, let la = monitor.loadAverage {
-                Text(String(format: "负载 %.2f / %.2f / %.2f · %.0f°C",
-                            la.one, la.five, la.fifteen, monitor.hottest?.celsius ?? 0))
-                    .font(Type.caption)
-                    .foregroundStyle(.tertiary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 0)
+            HStack(spacing: 5) {
+                Text("\(monitor.cores) 核")
+                if let t = monitor.cpuTemp {
+                    Text("·").foregroundStyle(Color.primary.opacity(0.18))
+                    Text("\(Int(t))°C")
+                }
+                if tall, let la = monitor.loadAverage {
+                    Text("·").foregroundStyle(Color.primary.opacity(0.18))
+                    Text(String(format: "负载 %.2f", la.one))
+                }
+                Spacer(minLength: 0)
             }
+            .font(.system(size: 10.5, design: .rounded))
+            .foregroundStyle(.tertiary)
+            .monospacedDigit()
         }
     }
 
@@ -662,86 +725,77 @@ struct HubWidgetBody: View {
     private var weatherBody: some View {
         Group {
             if let w = store.weatherNow {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(w.tempText)
-                        .font(.system(size: square ? 34 : 28, weight: .light, design: .rounded))
-                        .monospacedDigit()
-                    Text(w.place).font(Type.callout).foregroundStyle(.secondary).lineLimit(1)
-                    if !square {
-                        Text([w.humidity.map { "湿度 \($0)%" }, w.wind.map { String(format: "风速 %.0f km/h", $0) }]
-                            .compactMap { $0 }.joined(separator: " · "))
-                            .font(Type.caption)
-                            .foregroundStyle(.tertiary)
+                HStack(alignment: .center, spacing: Space.s) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(w.tempText)
+                            .font(.system(size: square ? 38 : 30, weight: .light, design: .rounded))
+                            .monospacedDigit()
+                        Text(w.place)
+                            .font(Type.callout)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
+                        let bits = [w.humidity.map { "湿度 \($0)%" },
+                                    w.wind.map { String(format: "风速 %.0f km/h", $0) }].compactMap { $0 }
+                        if !bits.isEmpty {
+                            Text(bits.joined(separator: " · "))
+                                .font(Type.caption)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
                     }
+                    Spacer(minLength: Space.s)
+                    // 右侧留白太多：用一枚大号天气图标把空间「撑住」。
+                    Icon.weather.body(size: square ? 34 : 26)
+                        .foregroundStyle(Palette.warn.opacity(0.55))
+                        .frame(width: square ? 38 : 30)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             } else {
                 HubEmpty(title: "天气还没取到", detail: "稍等几秒，或去设置里检查地区。")
             }
         }
     }
 
-    // MARK: 诗词
-
-    private var poemBody: some View {
-        VStack(alignment: .leading, spacing: Space.s) {
-            // 一行诗配一张 152pt 的卡会显得空：把诗句垂直居中，空白就变成「留白」。
-            if !tall { Spacer(minLength: 0) }
-            Text(store.poem)
-                .font(square ? Type.callout : Type.subheading)
-                .lineLimit(tall ? 4 : (square ? 3 : 2))
-                .fixedSize(horizontal: false, vertical: true)
-            if tall {
-                Spacer(minLength: 0)
-                Text("每次启动随机抽一句")
-                    .font(Type.caption)
-                    .foregroundStyle(.tertiary)
-            } else {
-                Spacer(minLength: 0)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     // MARK: 快捷入口
 
     private var quickBody: some View {
-        let entries: [(String, Icon)] = [("新建待办", .todo), ("写便签", .memo),
-                                         ("传文件", .transfer), ("一起看", .play)]
-        return VStack(spacing: Space.m) {
-            HStack(spacing: Space.m) {
-                ForEach(entries.prefix(2).indices, id: \.self) { i in
-                    quickTile(entries[i].0, entries[i].1)
-                }
+        let entries: [(String, Icon, HubDestination)] = [("新建待办", .todo, .todo),
+                                                        ("写便签", .memo, .memo),
+                                                        ("传文件", .transfer, .transfer),
+                                                        ("一起看", .play, .watch)]
+        return VStack(spacing: 7) {
+            HStack(spacing: 7) {
+                quickTile(entries[0].0, entries[0].1) { onGo(entries[0].2) }
+                quickTile(entries[1].0, entries[1].1) { onGo(entries[1].2) }
             }
-            HStack(spacing: Space.m) {
-                ForEach(entries.suffix(2).indices, id: \.self) { i in
-                    quickTile(entries[i].0, entries[i].1)
-                }
+            HStack(spacing: 7) {
+                quickTile(entries[2].0, entries[2].1) { onGo(entries[2].2) }
+                quickTile(entries[3].0, entries[3].1) { onGo(entries[3].2) }
             }
         }
     }
 
-    private func quickTile(_ title: String, _ icon: Icon) -> some View {
-        Button {
-            switch title {
-            case "新建待办": onGo(.todo)
-            case "写便签": onGo(.memo)
-            case "传文件": onGo(.transfer)
-            default: onGo(.watch)
-            }
-        } label: {
-            HStack(spacing: Space.s) {
-                icon.body(size: 11).foregroundStyle(Palette.accent)
-                Text(title).font(Type.caption)
+    private func quickTile(_ title: String, _ icon: Icon, run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Palette.accent.opacity(0.12))
+                    icon.body(size: 10.5).foregroundStyle(Palette.accent)
+                }
+                .frame(width: 22, height: 22)
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, Space.m)
-            .frame(height: 34)
+            .padding(.horizontal, 9)
+            .frame(height: 36)
             .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: Radius.chip, style: .continuous)
-                .fill(Color.primary.opacity(0.045)))
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.primary.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Palette.cardStroke, lineWidth: 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -873,39 +927,46 @@ private struct AlmanacWidgetBody: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(TodayBadge.dateText(Date()))
-                .font(square ? Type.caption : Type.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+        VStack(alignment: .leading, spacing: Space.s) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(TodayBadge.dateText(Date()))
+                    .font(.system(size: square ? 13 : 14, weight: .semibold))
+                    .lineLimit(1)
+                if let d = data {
+                    Text("农历 \(d.lunar)\(d.ganZhi.isEmpty ? "" : " · \(d.ganZhi)")")
+                        .font(Type.caption)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                } else if failed {
+                    Text("黄历暂时读不到").font(Type.caption).foregroundStyle(.tertiary)
+                } else {
+                    Text("读取农历…").font(Type.caption).foregroundStyle(.tertiary)
+                }
+            }
 
             if let d = data {
-                Text("农历 \(d.lunar)\(d.ganZhi.isEmpty ? "" : " · \(d.ganZhi)")")
-                    .font(Type.caption)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                sideRow("宜", color: Palette.online, items: d.yi)
-                if !square {
-                    sideRow("忌", color: Palette.danger, items: d.ji)
+                VStack(alignment: .leading, spacing: 5) {
+                    sideRow("宜", color: Palette.online, items: d.yi)
+                    if !square {
+                        sideRow("忌", color: Palette.danger, items: d.ji)
+                    }
                 }
-            } else if failed {
-                Text("黄历暂时读不到").font(Type.caption).foregroundStyle(.tertiary)
-            } else {
-                Text("读取农历…").font(Type.caption).foregroundStyle(.tertiary)
+                .padding(.top, 2)
             }
+            Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .task { await load() }
     }
 
     private func sideRow(_ title: String, color: Color, items: [String]) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Text(title)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 14, height: 14)
-                .background(RoundedRectangle(cornerRadius: 3.5, style: .continuous).fill(color))
-            Text(items.isEmpty ? "无" : items.prefix(square ? 2 : 4).joined(separator: "、"))
+                .frame(width: 15, height: 15)
+                .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(color.opacity(0.9)))
+            Text(items.isEmpty ? "无" : items.prefix(square ? 3 : 5).joined(separator: "  "))
                 .font(Type.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -935,19 +996,34 @@ private struct MiniSpark: View {
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width, h = geo.size.height
-            let count = max(samples.count - 1, 1)
-            ZStack(alignment: .bottomLeading) {
-                RoundedRectangle(cornerRadius: Radius.chip, style: .continuous)
-                    .fill(Color.primary.opacity(0.04))
-                Path { p in
-                    for (i, s) in samples.enumerated() {
-                        let x = w * CGFloat(i) / CGFloat(count)
-                        let y = h - h * CGFloat(min(max(s.cpu, 0), 1))
-                        if i == 0 { p.move(to: CGPoint(x: x, y: y)) } else { p.addLine(to: CGPoint(x: x, y: y)) }
-                    }
-                }
-                .stroke(Palette.accent.opacity(0.85), style: StrokeStyle(lineWidth: 1.6, lineJoin: .round))
+            let pts = samples.enumerated().map { i, s -> CGPoint in
+                let x = samples.count > 1 ? w * CGFloat(i) / CGFloat(samples.count - 1) : 0
+                let y = h - h * CGFloat(min(max(s.cpu, 0), 1))
+                return CGPoint(x: x, y: y)
             }
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.primary.opacity(0.035))
+
+                if pts.count > 1 {
+                    Path { p in
+                        p.move(to: CGPoint(x: 0, y: h))
+                        for pt in pts { p.addLine(to: pt) }
+                        p.addLine(to: CGPoint(x: w, y: h))
+                        p.closeSubpath()
+                    }
+                    .fill(LinearGradient(colors: [Palette.accent.opacity(0.22), Palette.accent.opacity(0)],
+                                         startPoint: .top, endPoint: .bottom))
+
+                    Path { p in
+                        p.move(to: pts[0])
+                        for pt in pts.dropFirst() { p.addLine(to: pt) }
+                    }
+                    .stroke(Palette.accent.opacity(0.9),
+                            style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
     }
 }

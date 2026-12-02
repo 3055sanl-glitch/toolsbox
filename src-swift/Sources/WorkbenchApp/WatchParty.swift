@@ -88,6 +88,19 @@ final class WatchSession: ObservableObject {
     @Published private(set) var syncTick = 0
     @Published private(set) var lastEventFrom = ""
 
+    /// 房间服务状态：房间码与信令都要它，没有它「一起看」只能本地看文件。
+    enum ServiceState: Equatable {
+        case unknown            // 还没探测
+        case off                // 没有服务在跑
+        case starting           // 正在拉起
+        case on(version: String)
+        case failed(String)
+    }
+
+    @Published private(set) var service: ServiceState = .unknown
+
+    var serviceOn: Bool { if case .on = service { return true }; return false }
+
     /// 本机服务端口与局域网地址，由页面在出现时注入。
     var localPort = 8787
     var lanIP = ""
@@ -112,6 +125,47 @@ final class WatchSession: ObservableObject {
         self.lanIP = lanIP
         if serverAddress.isEmpty, !lanIP.isEmpty {
             serverAddress = "\(lanIP):\(localPort)"
+        }
+    }
+
+    // MARK: 房间服务
+
+    /// 探测本机 `:port/health`，成功即视为服务可用。
+    func probeService() async {
+        guard let url = URL(string: "http://127.0.0.1:\(localPort)/health") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1.6
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+            // /health 有两种形态：{ok,data:{version}} 与平铺的 {version}
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let nested = obj?["data"] as? [String: Any]
+            service = .on(version: (nested?["version"] as? String) ?? (obj?["version"] as? String) ?? "")
+        } catch {
+            service = .off
+        }
+    }
+
+    /// 导出部署包这类失败，复用页面上的提示位（不弹窗、不打断）。
+    func reportServiceNote(_ text: String) { errorText = text }
+
+    /// 「开启服务」：让 Store 把内嵌的 workbench-server 拉起来，起来后再探一次。
+    func startService(using store: Store) {
+        guard service != .starting else { return }
+        service = .starting
+        store.ensureBackend(force: true) { [weak self] ok in
+            guard let self else { return }
+            Task { @MainActor in
+                guard ok else {
+                    self.service = .failed("没能启动本地服务，确认 App 完整安装后再试。")
+                    return
+                }
+                await self.probeService()
+                if !self.serviceOn {
+                    self.service = .failed("端口 \(self.localPort) 没有响应，可能被别的程序占了。")
+                }
+            }
         }
     }
 
@@ -360,6 +414,7 @@ struct WatchPage: View {
     @State private var chatDraft = ""
     /// 本机正在拖进度：拖动期间不跟随房间事件，免得手一松就被拉回去。
     @State private var scrubbing = false
+    @State private var showingDeploy = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -375,7 +430,9 @@ struct WatchPage: View {
         .onAppear {
             session.configure(port: store.device.port, lanIP: store.device.lanIP)
             if urlDraft.isEmpty { urlDraft = session.videoURL }
+            Task { await session.probeService() }
         }
+        .sheet(isPresented: $showingDeploy) { WatchDeploySheet() }
         // 启动瞬间 LAN IP 还是空的：等探测/peer 信息回来再补上，避免把 127.0.0.1 发给别人。
         .onChange(of: store.device.lanIP) { ip in
             session.configure(port: store.device.port, lanIP: ip)
@@ -404,6 +461,127 @@ struct WatchPage: View {
         }
     }
 
+    // MARK: 房间服务卡
+
+    /// 服务状态 + 一键开启 + 部署包。没有服务就没有房间码，所以放在最前面。
+    private var serviceCard: some View {
+        VStack(alignment: .leading, spacing: Space.m) {
+            HStack(spacing: Space.m) {
+                ZStack {
+                    Circle().fill(serviceColor.opacity(0.14)).frame(width: 26, height: 26)
+                    Circle().fill(serviceColor).frame(width: 7, height: 7)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(serviceTitle).font(Type.subheading)
+                    Text(serviceDetail)
+                        .font(Type.caption)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: Space.m)
+
+                switch session.service {
+                case .starting:
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("启动中…").font(Type.caption).foregroundStyle(.secondary)
+                    }
+                case .on:
+                    Button("重新检测") { Task { await session.probeService() } }
+                        .buttonStyle(.borderless)
+                        .font(Type.caption)
+                default:
+                    Button {
+                        session.startService(using: store)
+                    } label: {
+                        Text("开启服务").font(Type.caption)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+
+            HStack(spacing: Space.l) {
+                Button {
+                    do {
+                        let url = try WatchDeploy.export()
+                        WatchDeploy.reveal(url)
+                    } catch {
+                        session.reportServiceNote(error.localizedDescription)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Icon.transfer.body(size: 9)
+                        Text("导出部署包")
+                    }
+                    .font(Type.caption)
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    showingDeploy = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Icon.book.body(size: 9)
+                        Text("部署说明")
+                    }
+                    .font(Type.caption)
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: Space.m)
+                Text("服务只发房间码与播放信令，不中转视频")
+                    .font(Type.micro)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(Space.l)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Radius.tile, style: .continuous)
+            .fill(Color.primary.opacity(0.035)))
+        .overlay(RoundedRectangle(cornerRadius: Radius.tile, style: .continuous)
+            .strokeBorder(Palette.cardStroke, lineWidth: 1))
+    }
+
+    private var serviceColor: Color {
+        switch session.service {
+        case .on: return Palette.online
+        case .starting: return Palette.warn
+        case .failed: return Palette.danger
+        case .off: return Color.secondary.opacity(0.5)
+        case .unknown: return Color.secondary.opacity(0.5)
+        }
+    }
+
+    private var serviceTitle: String {
+        switch session.service {
+        case .on: return "房间服务 · 已开启"
+        case .starting: return "正在启动房间服务…"
+        case .failed: return "房间服务启动失败"
+        case .off: return "房间服务未开启"
+        case .unknown: return "正在检测房间服务…"
+        }
+    }
+
+    private var serviceDetail: String {
+        switch session.service {
+        case .on(let version):
+            let v = version.isEmpty ? "" : " · v\(version)"
+            return "\(session.shareAddress)\(v)"
+        case .failed(let why):
+            return why
+        case .starting:
+            return "正在拉起本机服务，通常一秒内就好。"
+        case .off:
+            return "点「开启服务」，本机和同一 Wi-Fi 的设备就能开房了。"
+        case .unknown:
+            return "稍等一下。"
+        }
+    }
+
     private var pageCaption: String {
         if session.connected {
             let title = session.videoTitle.isEmpty ? "还没选片" : session.videoTitle
@@ -416,6 +594,8 @@ struct WatchPage: View {
 
     private var entryBody: some View {
         VStack(alignment: .leading, spacing: 14) {
+            serviceCard
+
             Picker("", selection: $session.mode) {
                 ForEach(WatchSession.Mode.allCases) { m in
                     Text(m.label).tag(m)

@@ -1,0 +1,11 @@
+# 反向代理示例：Caddy 会自动申请证书，并自动处理 WebSocket 的 Upgrade。
+# 把 watch.example.com 换成你自己的域名，然后：caddy run --config Caddyfile
+watch.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8787 {
+		# 房间里可能长时间没有信令，别提前断开
+		transport http {
+			read_timeout 0
+		}
+	}
+}

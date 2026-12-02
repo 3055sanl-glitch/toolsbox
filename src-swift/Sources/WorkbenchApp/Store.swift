@@ -541,6 +541,20 @@ final class Store: ObservableObject {
         backend.stop()
     }
 
+    /// 确保内嵌服务在跑（「一起看 → 开启服务」）。
+    /// - Parameter force: 为 true 时即使认为已就绪也重新确认一次 ——
+    ///   服务进程可能已经意外退出，而 `backendReady` 还停在 true。
+    func ensureBackend(force: Bool = false, _ done: @escaping (Bool) -> Void) {
+        if backendReady && !force {
+            done(true)
+            return
+        }
+        backend.ensure { [weak self] ok in
+            if ok { self?.backendReady = true }
+            done(ok)
+        }
+    }
+
     // MARK: - API 透传（供工具页调用）
 
     /// 用内置阅读器打开文本。

@@ -358,10 +358,9 @@ struct ContentView: View {
 
 // MARK: - 左侧功能栏
 //
-// 两态：
-//   常规（≥1080）图标 + 文字 + 角标，184 宽；
-//   紧凑（<1080）只剩图标，64 宽，靠 tooltip 说名字——窄窗口里正文比导航重要。
-// 选中态用「左侧 3pt 指示条 + 底色」，比整块高亮更轻。
+// 固定一种形态：**纯图标竖列**，64pt（窄窗口 56pt）。
+// 名字只在 hover 时用 tooltip 说 —— 五个入口天天见，文字是纯占地方。
+// 选中态 = 图标染色 + 底色 + 左侧 3pt 指示条；未选中 hover 才出一层很淡的底。
 
 struct RailView: View {
     @Binding var tab: RailTab
@@ -372,36 +371,7 @@ struct RailView: View {
     @State private var hovered: RailTab?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.xxs) {
-            identity
-
-            Spacer().frame(height: layout.isCompact ? Space.l : Space.xl)
-
-            ForEach(RailTab.allCases.filter { $0 != .settings }) { t in
-                railButton(t)
-            }
-
-            Spacer(minLength: Space.l)
-
-            Rectangle().fill(Palette.hairline)
-                .frame(height: 1)
-                .padding(.horizontal, layout.isCompact ? 12 : 14)
-                .padding(.bottom, Space.s)
-            railButton(.settings)
-        }
-        .padding(.top, Metric.titlebarInset - 6)
-        .padding(.bottom, Space.l)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(GlassSurface(kind: .sidebar, tint: Palette.railTint(scheme)))
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(Palette.hairline).frame(width: 1)
-        }
-    }
-
-    /// 顶部身份区：头像 + 机器名。紧凑态只留头像。
-    @ViewBuilder
-    private var identity: some View {
-        if layout.isCompact {
+        VStack(spacing: 0) {
             DeviceAvatar(
                 deviceId: store.device.deviceId,
                 name: store.device.name,
@@ -410,69 +380,59 @@ struct RailView: View {
                 showsStatus: false
             )
             .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
-            .frame(maxWidth: .infinity)
             .help("我：\(store.device.name.isEmpty ? "本机" : store.device.name)")
-        } else {
-            HStack(spacing: Space.m) {
-                DeviceAvatar(
-                    deviceId: store.device.deviceId,
-                    name: store.device.name,
-                    size: 30,
-                    online: store.backendReady,
-                    showsStatus: false
-                )
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+            .padding(.top, Metric.titlebarInset - 4)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(store.device.name.isEmpty ? "本机" : store.device.name)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                    Text(store.backendReady ? "服务已连接" : "正在启动…")
-                        .font(Type.micro)
-                        .foregroundStyle(store.backendReady ? Palette.online : Color.secondary)
-                        .lineLimit(1)
+            Spacer().frame(height: layout.isCompact ? Space.l : Space.xl)
+
+            VStack(spacing: 3) {
+                ForEach(RailTab.allCases.filter { $0 != .settings }) { t in
+                    railButton(t)
                 }
-                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 12)
-            .help("我：\(store.device.name.isEmpty ? "本机" : store.device.name)")
+
+            Spacer(minLength: Space.l)
+
+            Rectangle().fill(Palette.hairline)
+                .frame(width: 26, height: 1)
+                .padding(.bottom, Space.m)
+
+            railButton(.settings)
+                .padding(.bottom, Space.m)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(GlassSurface(kind: .sidebar, tint: Palette.railTint(scheme)))
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(Palette.hairline).frame(width: 1)
         }
     }
 
     private func railButton(_ t: RailTab) -> some View {
         let selected = tab == t
         let hot = hovered == t
-        let shape = RoundedRectangle(cornerRadius: Radius.tile, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         let badge = (t == .entertainment && feeds.newCount > 0) ? feeds.newCount : 0
 
         return Button {
             guard tab != t else { return }
             withAnimation(Motion.snap) { tab = t }
         } label: {
-            HStack(spacing: Space.l) {
-                t.icon.body(size: 16)
-                    .foregroundStyle(selected ? Palette.accent : Color.secondary)
-                    .frame(width: 20)
-
-                if !layout.isCompact {
-                    Text(t.label)
-                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? Color.primary : Color.secondary)
-                    Spacer(minLength: 0)
-                    if badge > 0 { CountBadge(count: badge) }
-                } else if badge > 0 {
-                    Circle().fill(Palette.danger).frame(width: 6, height: 6)
+            t.icon.body(size: 17)
+                .foregroundStyle(selected ? Palette.accent : (hot ? Color.primary : Color.secondary))
+                .frame(width: 40, height: 40)
+                .background(
+                    shape.fill(selected ? Palette.selectionFill
+                                : (hot ? Color.primary.opacity(0.055) : Color.clear))
+                )
+                .overlay(alignment: .topTrailing) {
+                    if badge > 0 {
+                        Circle()
+                            .fill(Palette.danger)
+                            .frame(width: 6, height: 6)
+                            .offset(x: -6, y: 6)
+                    }
                 }
-            }
-            .padding(.horizontal, layout.isCompact ? 0 : 11)
-            .frame(height: Metric.railButtonH)
-            .frame(maxWidth: .infinity, alignment: layout.isCompact ? .center : .leading)
-            .background(
-                shape.fill(selected ? Palette.selectionFill
-                            : (hot ? Color.primary.opacity(0.055) : Color.clear))
-            )
-            .padding(.horizontal, layout.isCompact ? 12 : 10)
-            .contentShape(shape)
+                .contentShape(shape)
         }
         .buttonStyle(.plain)
         .onHover { inside in
@@ -480,7 +440,7 @@ struct RailView: View {
                 if inside { hovered = t } else if hovered == t { hovered = nil }
             }
         }
-        .help(layout.isCompact ? "\(t.label) · \(t.hint)" : t.hint)
+        .help("\(t.label) · \(t.hint)")
         .accessibilityLabel(t.label)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }

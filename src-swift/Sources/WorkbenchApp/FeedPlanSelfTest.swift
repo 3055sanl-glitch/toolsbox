@@ -183,6 +183,36 @@ enum FeedPlanSelfTest {
             check("封面缩到最长边 1080", false, "编码失败")
         }
 
+        // 小红书详情必须按 note_id 挑笔记：state 里常同时有几篇，
+        // 取第一条会出现「标题是 A、图是 B」——这是用户实测到的问题。
+        check("从 /explore/ 取到 note_id",
+              XhsWeb.noteId(in: "https://www.xiaohongshu.com/explore/64f0a1b2c3?xsec_token=ABC") == "64f0a1b2c3",
+              XhsWeb.noteId(in: "https://www.xiaohongshu.com/explore/64f0a1b2c3?xsec_token=ABC") ?? "nil")
+        check("从 /discovery/item/ 取到 note_id",
+              XhsWeb.noteId(in: "https://www.xiaohongshu.com/discovery/item/65aa11bb") == "65aa11bb")
+        check("主页链接取不到 note_id（应当放弃详情页）",
+              XhsWeb.noteId(in: "https://www.xiaohongshu.com/user/profile/5f0c1") == nil)
+        check("query 里的 noteId 也能取到",
+              XhsWeb.noteId(in: "https://www.xiaohongshu.com/note?noteId=66cc22dd&x=1") == "66cc22dd")
+        check("id 会以 JSON 字符串注入脚本",
+              XhsWeb.extractScript(noteId: "65aa11bb").contains("\"65aa11bb\""))
+        check("没有 id 时脚本退化为 null",
+              XhsWeb.extractScript(noteId: nil).contains("var want = null;"))
+        check("脚本会回填实际笔记 id（双重校验）",
+              XhsWeb.extractScript(noteId: "abc").contains("out.nid = idOf"))
+
+        // 布局里出现「已下架的小组件」时，只跳过那一条，别把整份布局回退默认
+        let layoutJSON = #"""
+        [{"kind":"todo","size":"wide"},{"kind":"poem","size":"wide"},
+         {"kind":"feeds","size":"huge"},{"kind":"todo","size":"square"}]
+        """#.data(using: .utf8)!
+        let parsed = HubLayoutStore.decode(layoutJSON)
+        check("下架的小组件只跳过自己", parsed.map(\.kind) == [.todo, .feeds],
+              parsed.map(\.kind.rawValue).joined(separator: ","))
+        check("非法尺寸回落默认", parsed.last?.size == HubWidgetKind.feeds.defaultSize,
+              parsed.last?.size.rawValue ?? "nil")
+        check("重复项只保留第一个", parsed.filter { $0.kind == .todo }.count == 1)
+
         // 实况片段下载链路（可选，需要真实直链）
         if let raw = ProcessInfo.processInfo.environment["WB_LIVE_URL"], let url = URL(string: raw) {
             let local = await LiveClipCache.shared.local(for: url)
