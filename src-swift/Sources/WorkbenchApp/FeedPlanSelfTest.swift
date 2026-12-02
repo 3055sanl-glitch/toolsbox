@@ -213,18 +213,45 @@ enum FeedPlanSelfTest {
               parsed.last?.size.rawValue ?? "nil")
         check("重复项只保留第一个", parsed.filter { $0.kind == .todo }.count == 1)
 
-        // v6.27：旧三种尺寸升级映射到新的四格跨度（square→两格 / wide→三格 / tall→整行）
+        // v6.27/v6.29：旧尺寸一路迁移到「横向跨度 × 纵向行数」
         let legacySizesJSON = #"""
         [{"kind":"todo","size":"square"},{"kind":"feeds","size":"wide"},{"kind":"memo","size":"tall"}]
         """#.data(using: .utf8)!
         let legacyParsed = HubLayoutStore.decode(legacySizesJSON)
-        check("旧尺寸映射：square→两格", legacyParsed.first?.size == .s2,
+        check("旧尺寸映射：square→2×1", legacyParsed.first?.size == HubWidgetSize(w: 2, h: 1),
               legacyParsed.first?.size.rawValue ?? "nil")
-        check("旧尺寸映射：wide→三格", legacyParsed.dropFirst().first?.size == .s3,
+        check("旧尺寸映射：wide→3×1", legacyParsed.dropFirst().first?.size == HubWidgetSize(w: 3, h: 1),
               legacyParsed.dropFirst().first?.size.rawValue ?? "nil")
-        check("旧尺寸映射：tall→整行", legacyParsed.last?.size == .s4,
+        check("旧尺寸映射：tall→4×1", legacyParsed.last?.size == HubWidgetSize(w: 4, h: 1),
               legacyParsed.last?.size.rawValue ?? "nil")
-        check("跨度都在 1~4 之间", legacyParsed.allSatisfy { (1...4).contains($0.size.span) })
+        check("v6.27 的 s1~s4 继续认识",
+              HubWidgetSize(legacyRaw: "s1") == HubWidgetSize(w: 1, h: 1)
+                  && HubWidgetSize(legacyRaw: "s4") == HubWidgetSize(w: 4, h: 1))
+
+        // v6.29：尺寸边界钳制 —— 横向 1~4、纵向 1~2、总格数 ≤4（方形 2×2 封顶）
+        let clamped = [HubWidgetSize(w: 9, h: 5), HubWidgetSize(w: 3, h: 2),
+                       HubWidgetSize(w: 0, h: 0), HubWidgetSize(w: 2, h: 2), HubWidgetSize(w: 4, h: 2)]
+        check("边界钳制：总格数不超过 4", clamped.allSatisfy { $0.cells <= 4 },
+              clamped.map { $0.rawValue }.joined(separator: " "))
+        check("越界钳到有效档", clamped[0] == HubWidgetSize(w: 4, h: 1) && clamped[2] == HubWidgetSize(w: 1, h: 1),
+              clamped[0].rawValue + "/" + clamped[2].rawValue)
+
+        // v6.29：货架式装箱 —— 竖两行的卡要占住下一行，后面的卡能绕开空位
+        let packed = HubGrid.pack([
+            HubWidgetItem(.weather, HubWidgetSize(w: 2, h: 2)),
+            HubWidgetItem(.todo, HubWidgetSize(w: 2, h: 1)),
+            HubWidgetItem(.feeds, HubWidgetSize(w: 2, h: 1))
+        ])
+        check("装箱：2×2 占左上，右侧顺延", packed["weather"] == HubGridPos(col: 0, row: 0)
+              && packed["todo"] == HubGridPos(col: 2, row: 0),
+              packed.map { "\($0.key)@\($0.value.col),\($0.value.row)" }.sorted().joined(separator: " "))
+        check("装箱：被 2×2 挡住的位置绕到下一行右侧", packed["feeds"] == HubGridPos(col: 2, row: 1),
+              packed["feeds"].map { "\($0.col),\($0.row)" } ?? "nil")
+        let packedFull = HubGrid.pack([
+            HubWidgetItem(.todo, HubWidgetSize(w: 4, h: 1)),
+            HubWidgetItem(.weather, HubWidgetSize(w: 2, h: 2))
+        ])
+        check("装箱：整行卡占满一行，下一张下移", packedFull["weather"] == HubGridPos(col: 0, row: 1))
 
         // 实况片段下载链路（可选，需要真实直链）
         if let raw = ProcessInfo.processInfo.environment["WB_LIVE_URL"], let url = URL(string: raw) {

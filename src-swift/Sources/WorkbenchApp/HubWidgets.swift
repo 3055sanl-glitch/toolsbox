@@ -4,61 +4,78 @@ import AppKit
 // MARK: - 中枢小组件：模型
 //
 // 设计对齐 iOS / macOS 的小组件：每个功能是一张不可再分的卡片，
-// 网格一行**四格**，卡片可占 1~4 格，可增删、可换跨度、可拖动排序，
-// 布局落在 UserDefaults 里，重启后原样恢复。
+// 网格一行**四格**，卡片可占 1~4 格宽、1~2 行高（总格数最多 4，即 2×2 方形），
+// 可增删、可拖角调尺寸、可拖着跑实时换位，布局落在 UserDefaults 里，重启后原样恢复。
 
-/// 小组件尺寸 = 横向跨度（一行共四格）。
-enum HubWidgetSize: String, Codable, CaseIterable, Identifiable {
-    case s1, s2, s3, s4
+/// 小组件尺寸 = 横向跨度 w（1~4 格）× 纵向行数 h（1~2 行）。
+///
+/// 边界规则在构造器里统一钳制：
+/// - 横向 1~4，纵向 1~2；
+/// - 总格数最多 4（w×h ≤ 4）——超出时优先保横向跨度，把纵向压回一行。
+struct HubWidgetSize: Codable, Hashable, Identifiable {
+    var w: Int
+    var h: Int
+
+    init(w: Int, h: Int) {
+        let cw = max(1, min(4, w))
+        let ch = max(1, min(2, h))
+        self.w = cw
+        self.h = cw * ch > 4 ? max(1, 4 / cw) : ch
+    }
+
+    /// 所有可取的尺寸：单行四档 + 竖向两行两档。
+    static let allCases: [HubWidgetSize] = [
+        .init(w: 1, h: 1), .init(w: 2, h: 1), .init(w: 3, h: 1), .init(w: 4, h: 1),
+        .init(w: 1, h: 2), .init(w: 2, h: 2)
+    ]
 
     var id: String { rawValue }
-
-    /// 占几格（1~4）。
-    var span: Int {
-        switch self {
-        case .s1: return 1
-        case .s2: return 2
-        case .s3: return 3
-        case .s4: return 4
-        }
-    }
+    var rawValue: String { "\(w)x\(h)" }
+    var cells: Int { w * h }
+    var isTall: Bool { h >= 2 }
 
     var label: String {
-        switch self {
-        case .s1: return "一格"
-        case .s2: return "两格"
-        case .s3: return "三格"
-        case .s4: return "整行"
+        switch (w, h) {
+        case (1, 1): return "一格"
+        case (2, 1): return "两格"
+        case (3, 1): return "三格"
+        case (4, 1): return "整行"
+        case (1, 2): return "竖两格"
+        case (2, 2): return "方形"
+        default: return rawValue
         }
     }
 
-    func height(compact: Bool) -> CGFloat {
-        switch self {
-        case .s1: return compact ? 140 : 146
-        case .s2: return compact ? 148 : 158
-        case .s3: return compact ? 156 : 166
-        case .s4: return compact ? 296 : 322
-        }
+    /// 卡片高度：行高 × 行数 + 行间距。
+    func height(rowH: CGFloat, gap: CGFloat) -> CGFloat {
+        CGFloat(h) * rowH + CGFloat(h - 1) * gap
     }
 
-    /// 编辑态点一下轮换：一格 → 两格 → 三格 → 整行 → 一格。
-    var next: HubWidgetSize {
-        switch self {
-        case .s1: return .s2
-        case .s2: return .s3
-        case .s3: return .s4
-        case .s4: return .s1
-        }
+    // MARK: 编解码（兼容 v6.27 的 s1~s4 与更早的 square/wide/tall）
+
+    init(from decoder: Decoder) throws {
+        let box = try decoder.singleValueContainer().decode(String.self)
+        self = HubWidgetSize(legacyRaw: box) ?? HubWidgetSize(w: 3, h: 1)
     }
 
-    /// 旧版三种尺寸的迁移映射：方形→两格、长方形→三格、大号→整行。
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+
+    /// 旧值迁移：square→2×1、wide→3×1、tall→4×1；"2x2" 这类新格式直接认。
     init?(legacyRaw raw: String) {
+        let parts = raw.split(separator: "x").compactMap { Int($0) }
+        if parts.count == 2 {
+            self.init(w: parts[0], h: parts[1])
+            return
+        }
         switch raw {
-        case "square": self = .s2
-        case "wide": self = .s3
-        case "tall": self = .s4
-        default:
-            if let s = HubWidgetSize(rawValue: raw) { self = s } else { return nil }
+        case "s1": self.init(w: 1, h: 1)
+        case "s2", "square": self.init(w: 2, h: 1)
+        case "s3", "wide": self.init(w: 3, h: 1)
+        case "s4", "tall": self.init(w: 4, h: 1)
+        default: return nil
         }
     }
 }
@@ -138,13 +155,13 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
     /// 新建时的默认尺寸。
     var defaultSize: HubWidgetSize {
         switch self {
-        case .weather, .watch, .transfer: return .s2
-        case .monitor: return .s4
-        default: return .s3
+        case .weather, .watch, .transfer: return .init(w: 2, h: 1)
+        case .monitor: return .init(w: 4, h: 1)
+        default: return .init(w: 3, h: 1)
         }
     }
 
-    /// 允许的尺寸：网格一行四格，所有组件都能在 1~4 格之间随意调。
+    /// 允许的尺寸：所有组件都能在六档之间随意调（总格数 ≤ 4）。
     var allowedSizes: [HubWidgetSize] { HubWidgetSize.allCases }
 }
 
@@ -212,13 +229,13 @@ final class HubLayoutStore: ObservableObject {
     /// （黄历不再占卡：挪到页头问候语的最右边。）
     static var defaultLayout: [HubWidgetItem] {
         [
-            HubWidgetItem(.weather, .s2),
-            HubWidgetItem(.todo, .s3),
-            HubWidgetItem(.feeds, .s3),
-            HubWidgetItem(.memo, .s3),
-            HubWidgetItem(.device, .s2),
-            HubWidgetItem(.system, .s2),
-            HubWidgetItem(.quick, .s3)
+            HubWidgetItem(.weather, .init(w: 2, h: 1)),
+            HubWidgetItem(.todo, .init(w: 3, h: 1)),
+            HubWidgetItem(.feeds, .init(w: 3, h: 1)),
+            HubWidgetItem(.memo, .init(w: 3, h: 1)),
+            HubWidgetItem(.device, .init(w: 2, h: 1)),
+            HubWidgetItem(.system, .init(w: 2, h: 1)),
+            HubWidgetItem(.quick, .init(w: 3, h: 1))
         ]
     }
 
@@ -247,13 +264,12 @@ final class HubLayoutStore: ObservableObject {
         save()
     }
 
-    /// 右下角拖拽手柄落定：直接指定跨度（1~4）。
-    func setSize(_ kind: HubWidgetKind, span: Int) {
-        guard let target = HubWidgetSize.allCases.first(where: { $0.span == max(1, min(4, span)) }),
-              let i = items.firstIndex(where: { $0.kind == kind }),
-              kind.allowedSizes.contains(target) else { return }
-        guard items[i].size != target else { return }
-        items[i].size = target
+    /// 右下角拖拽手柄：拖到哪档就实时落成哪档（构造器里已做边界钳制）。
+    func setSize(_ kind: HubWidgetKind, _ size: HubWidgetSize) {
+        guard let i = items.firstIndex(where: { $0.kind == kind }),
+              kind.allowedSizes.contains(size) else { return }
+        guard items[i].size != size else { return }
+        items[i].size = size
         save()
     }
 
@@ -298,51 +314,73 @@ final class HubLayoutStore: ObservableObject {
 
 // MARK: - 网格排版
 
-/// 一行的排布：按跨度贪心装箱，一行最多四格，装不下就另起一行。
-/// 行内每个卡片的宽度 = 可用宽度 × (自己跨的格数 / 4)，剩余格数留白。
-enum HubRowPlan: Identifiable {
-    case row([HubWidgetItem])
+/// 网格里的一格坐标（卡片左上角）。一行固定四格。
+struct HubGridPos: Equatable {
+    let col: Int
+    let row: Int
+    static let columns = 4
+    /// 阅读顺序的序号：先上后下、先左后右。拖动换位时用它判断「该插到谁前面」。
+    var order: Int { row * Self.columns + col }
+}
 
-    var id: String {
-        // 只按 kind 组行：换跨度时行的身份尽量稳定，宽度/高度才能平滑动画。
-        "r-" + items.map(\.id).joined(separator: "_")
-    }
+/// 一次拖动会话：拿起那一刻的槽位与坐标 + 实时位移 + 是否处于落定动画中。
+struct HubDragState: Equatable {
+    let kind: HubWidgetKind
+    var originCol: Int
+    var originRow: Int
+    var originX: CGFloat
+    var originY: CGFloat
+    var tx: CGFloat = 0
+    var ty: CGFloat = 0
+    /// true = 已松手，正在飞回槽位（期间不再吃位移输入）。
+    var settling = false
+}
 
-    var items: [HubWidgetItem] {
-        switch self {
-        case .row(let list): return list
-        }
-    }
-
-    /// 行高 = 行内最高的那张卡。
-    func height(compact: Bool) -> CGFloat {
-        items.map { $0.size.height(compact: compact) }.max() ?? 160
-    }
-
-    /// 行内各卡宽度：按格数等分可用宽度（gap 由外面的布局扣掉）。
-    func widths(in available: CGFloat, gap: CGFloat) -> [CGFloat] {
-        let gaps = gap * CGFloat(max(items.count - 1, 0))
-        let usable = max(available - gaps, 0)
-        return items.map { usable * CGFloat($0.size.span) / 4 }
-    }
-
-    /// 贪心装箱：跨度加起来不超过四格就并排，否则另起一行。
-    static func plan(_ items: [HubWidgetItem]) -> [HubRowPlan] {
-        var out: [HubRowPlan] = []
-        var pending: [HubWidgetItem] = []
-        var used = 0
+/// 货架式装箱：把卡片序列摆到四列网格上，竖向两行的卡会同时占住下一行的同几列。
+enum HubGrid {
+    /// 按数组顺序给每张卡找第一个放得下的位置（左上角）。
+    /// 返回 kind 原始值 → 坐标。空间向下无限长，永远不会失败。
+    static func pack(_ items: [HubWidgetItem]) -> [String: HubGridPos] {
+        var used = Set<Int>()
+        var out: [String: HubGridPos] = [:]
         for item in items {
-            let span = item.size.span
-            if used + span > 4, !pending.isEmpty {
-                out.append(.row(pending))
-                pending = []
-                used = 0
+            let (w, h) = (item.size.w, item.size.h)
+            var row = 0
+            loop: while true {
+                if w <= HubGridPos.columns {
+                    for col in 0...(HubGridPos.columns - w) {
+                        var free = true
+                        check: for dr in 0..<h {
+                            for dc in 0..<w
+                            where used.contains((row + dr) * HubGridPos.columns + col + dc) {
+                                free = false
+                                break check
+                            }
+                        }
+                        if free {
+                            for dr in 0..<h {
+                                for dc in 0..<w { used.insert((row + dr) * HubGridPos.columns + col + dc) }
+                            }
+                            out[item.kind.rawValue] = HubGridPos(col: col, row: row)
+                            break loop
+                        }
+                    }
+                }
+                row += 1
             }
-            pending.append(item)
-            used += span
         }
-        if !pending.isEmpty { out.append(.row(pending)) }
         return out
+    }
+
+    /// 占用的总行数（算容器高度用）。
+    static func rows(of positions: [String: HubGridPos], items: [HubWidgetItem]) -> Int {
+        var bottom = 0
+        for item in items {
+            if let p = positions[item.kind.rawValue] {
+                bottom = max(bottom, p.row + item.size.h)
+            }
+        }
+        return max(bottom, 1)
     }
 }
 
@@ -357,6 +395,8 @@ struct HubWidgetShell<Content: View>: View {
     let item: HubWidgetItem
     var subtitle: String?
     var editing: Bool
+    /// 被拖着跑时为 true：投影加深、轻微放大，看起来像从桌面上被拎起来。
+    var lifted: Bool = false
     var onOpen: (() -> Void)?
     var onCycleSize: () -> Void
     var onRemove: () -> Void
@@ -382,9 +422,11 @@ struct HubWidgetShell<Content: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(surface)
         .overlay(border)
-        .shadow(color: Color.black.opacity(scheme == .dark ? (hot ? 0.38 : 0.26)
-                                                          : (hot ? 0.10 : 0.055)),
-                radius: hot ? 13 : 8, y: hot ? 5 : 3)
+        .shadow(color: Color.black.opacity(lifted ? (scheme == .dark ? 0.5 : 0.16)
+                                                  : scheme == .dark ? (hot ? 0.38 : 0.26)
+                                                                    : (hot ? 0.10 : 0.055)),
+                radius: lifted ? 24 : (hot ? 13 : 8),
+                y: lifted ? 12 : (hot ? 5 : 3))
         .overlay(alignment: .topTrailing) {
             if editing {
                 HStack(spacing: 4) {
@@ -435,7 +477,7 @@ struct HubWidgetShell<Content: View>: View {
             guard !editing, let onOpen else { return }
             onOpen()
         }
-        .scaleEffect(hot && !editing ? 1.006 : 1)
+        .scaleEffect(lifted ? 1.015 : (hot && !editing ? 1.006 : 1))
         .animation(Motion.snap, value: hot)
     }
 
@@ -555,10 +597,10 @@ struct HubWidgetBody: View {
     @ObservedObject private var memos = MemoStore.shared
     @ObservedObject private var watch = WatchSession.shared
 
-    /// 整行大卡（可放图表 / 长列表）。
-    private var tall: Bool { item.size == .s4 }
-    /// 小卡（一格 / 两格）：内容要收着排。
-    private var square: Bool { item.size.span <= 2 }
+    /// 竖向两行：列表类内容放得下更多条。
+    private var tall: Bool { item.size.h >= 2 }
+    /// 窄卡（≤2 格宽）：内容要收着排。
+    private var square: Bool { item.size.w <= 2 }
 
     var body: some View {
         Group {
@@ -945,22 +987,20 @@ struct HubWidgetBody: View {
 
 // MARK: - 右下角调整大小手柄
 
-/// 卡片右下角的「拖角调宽」手柄：横向拖动，每滑过一格单位宽度跨度 +1 / -1。
-/// 拖动基准取**按下那一刻**的卡宽，避免拖动过程中卡片变宽把手柄自己的参照物改掉。
+/// 卡片右下角的「拖角调尺寸」手柄：横向拖改跨度（一格~整行），纵向拖改行数（一行~两行），
+/// 总格数封顶 4（即 2×2 方形）。拖动过程中每跨过一格单位就**实时生效**，
+/// 卡片跟着动画长大 / 缩小；基准取按下那一刻的尺寸，避免卡片变化把参照物改掉。
 struct HubResizeHandle: View {
     let item: HubWidgetItem
-    let cardWidth: CGFloat
-    let gap: CGFloat
-    var onCommit: (Int) -> Void
+    /// 一格的宽度（含一份 gap），横向换档的判定单位。
+    let unit: CGFloat
+    /// 一行的高度（含一份 gap），纵向换档的判定单位。
+    let rowStep: CGFloat
+    var onChange: (HubWidgetSize) -> Void
 
     @State private var dragging = false
-    @State private var dragStartWidth: CGFloat = 0
-    @State private var previewSpan = 0
-
-    private var baseUnit: CGFloat {
-        let span = max(item.size.span, 1)
-        return max((dragStartWidth + gap) / CGFloat(span), 44)
-    }
+    @State private var base = HubWidgetSize(w: 2, h: 1)
+    @State private var preview: HubWidgetSize?
 
     var body: some View {
         ZStack {
@@ -985,21 +1025,27 @@ struct HubResizeHandle: View {
                 .onChanged { v in
                     if !dragging {
                         dragging = true
-                        dragStartWidth = cardWidth
-                        previewSpan = item.size.span
+                        base = item.size
+                        preview = item.size
                     }
-                    let delta = Int((v.translation.width / baseUnit).rounded())
-                    previewSpan = max(1, min(4, item.size.span + delta))
+                    let dw = Int((v.translation.width / max(unit, 44)).rounded())
+                    let dh = Int((v.translation.height / max(rowStep, 60)).rounded())
+                    // 两轴一起算，构造器统一钳制：横向 1~4、纵向 1~2、总格数 ≤4（超出先砍纵向）。
+                    let next = HubWidgetSize(w: base.w + dw, h: base.h + dh)
+                    // 触发条件：跨过一格单位的阈值 → 立即生效，卡片跟着动画变宽变高。
+                    if next != item.size {
+                        preview = next
+                        onChange(next)
+                    }
                 }
                 .onEnded { _ in
-                    if previewSpan != item.size.span { onCommit(previewSpan) }
                     dragging = false
-                    previewSpan = 0
+                    preview = nil
                 }
         )
         .overlay(alignment: .trailing) {
-            if dragging {
-                Text(label(previewSpan))
+            if dragging, let preview {
+                Text(preview.label)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 7)
@@ -1012,11 +1058,7 @@ struct HubResizeHandle: View {
             }
         }
         .animation(Motion.soft, value: dragging)
-        .help("拖动调整宽度：一格 → 整行")
-    }
-
-    private func label(_ span: Int) -> String {
-        ["", "一格", "两格", "三格", "整行"][max(1, min(4, span))]
+        .help("拖动调整大小：横向改跨度，纵向改行数（最多 2×2 方形）")
     }
 }
 

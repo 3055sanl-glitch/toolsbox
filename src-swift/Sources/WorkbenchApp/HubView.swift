@@ -29,6 +29,8 @@ struct HubView: View {
     @AppStorage("ui.showPoem") private var showPoem = true
     @State private var editing = false
     @State private var picking = false
+    /// 正在拖着跑的卡片（nil = 没在拖）。拖动全程卡片跟着指针连续移动。
+    @State private var drag: HubDragState?
 
     private var open: [TodoItem] { todos.filter { $0.deletedAt == nil && !$0.done } }
     private var overdue: [TodoItem] {
@@ -214,65 +216,193 @@ struct HubView: View {
     private var greeting: String { dayPhase.title }
     private var warmLine: String { dayPhase.warm }
 
-    // MARK: 小组件网格（一行四格）
+    // MARK: 小组件网格（一行四格，卡片可竖向占两行）
+
+    /// 单行的标准高度。
+    private var cellH: CGFloat { layout.isCompact ? 148 : 158 }
 
     private var grid: some View {
-        VStack(spacing: layout.gap) {
-            ForEach(HubRowPlan.plan(layoutStore.items)) { row in
-                rowView(row)
-            }
-        }
-        // 增删、排序、换跨度时的整体重排都交给这一条动画。
-        .animation(Motion.layout, value: layoutStore.items)
-    }
-
-    @ViewBuilder
-    private func rowView(_ row: HubRowPlan) -> some View {
         GeometryReader { geo in
-            let widths = row.widths(in: geo.size.width, gap: layout.gap)
-            HStack(spacing: layout.gap) {
-                ForEach(Array(row.items.enumerated()), id: \.element) { idx, item in
-                    widgetView(item)
-                        .frame(width: idx < widths.count ? widths[idx] : 0)
+            let unit = max((geo.size.width - layout.gap * 3) / 4, 40)
+            let rowStep = cellH + layout.gap
+            // 拖动中（未落定）时，被拖的卡不参与装箱 —— 其余卡片先合拢，
+            // 被拖的卡由「浮起来的副本」带着跟指针走。
+            let floating = drag?.settling != true ? drag?.kind : nil
+            let flowPos = HubGrid.pack(layoutStore.items.filter { $0.kind != floating })
+            let fullPos = HubGrid.pack(layoutStore.items)
+
+            ZStack(alignment: .topLeading) {
+                ForEach(layoutStore.items) { item in
+                    if let p = slot(for: item, flowPos: flowPos, fullPos: fullPos) {
+                        cardView(item,
+                                 pos: p,
+                                 unit: unit,
+                                 rowStep: rowStep,
+                                 invisible: drag?.kind == item.kind)
+                    }
+                }
+                // 拖动中的浮层：直接跟指针（不做动画，保证逐帧连续可见），
+                // 松手后由 settle 动画送回自己的槽位。
+                if let d = drag, let item = layoutStore.items.first(where: { $0.kind == d.kind }) {
+                    floatingCard(item, d: d, unit: unit, rowStep: rowStep)
                 }
             }
+            // 位置/尺寸变化的动画都吃这一条；拖动时浮层偏移不在此列（直接赋值）。
+            .animation(Motion.layout, value: posKey(flowPos, items: layoutStore.items.filter { $0.kind != floating }))
+            .animation(Motion.layout, value: layoutStore.items)
         }
-        .frame(height: row.height(compact: layout.isCompact))
+        .frame(height: gridHeight)
     }
 
-    private func widgetView(_ item: HubWidgetItem) -> some View {
-        GeometryReader { geo in
-            HubWidgetShell(item: item,
-                           subtitle: subtitle(for: item.kind),
-                           editing: editing,
-                           onOpen: { open(item.kind) },
-                           onCycleSize: { withAnimation(Motion.layout) { layoutStore.cycleSize(item.kind) } },
-                           onRemove: { withAnimation(Motion.layout) { layoutStore.remove(item.kind) } }) {
-                HubWidgetBody(item: item, onGo: onGo)
+    /// 容器高度：按完整装箱的行数算，拖动期间不抖。
+    private var gridHeight: CGFloat {
+        let fullPos = HubGrid.pack(layoutStore.items)
+        let rows = HubGrid.rows(of: fullPos, items: layoutStore.items)
+        return CGFloat(rows) * cellH + CGFloat(max(rows - 1, 0)) * layout.gap
+    }
+
+    /// 每张卡的槽位：正常走装箱结果；拖动中的卡停在自己被拿起时的位置（隐形接手势）。
+    private func slot(for item: HubWidgetItem,
+                      flowPos: [String: HubGridPos],
+                      fullPos: [String: HubGridPos]) -> HubGridPos? {
+        if let d = drag, d.kind == item.kind {
+            return d.settling ? fullPos[item.kind.rawValue] : HubGridPos(col: d.originCol, row: d.originRow)
+        }
+        return flowPos[item.kind.rawValue] ?? fullPos[item.kind.rawValue]
+    }
+
+    /// 动画键：所有卡片的槽位 + 尺寸拼成一个字符串，任何一处变化都会触发重排动画。
+    private func posKey(_ pos: [String: HubGridPos], items: [HubWidgetItem]) -> String {
+        items.map { item -> String in
+            let p = pos[item.kind.rawValue]
+            return "\(item.kind.rawValue):\(p?.col ?? -1),\(p?.row ?? -1),\(item.size.rawValue)"
+        }
+        .joined(separator: "|")
+    }
+
+    private func cardView(_ item: HubWidgetItem,
+                          pos: HubGridPos,
+                          unit: CGFloat,
+                          rowStep: CGFloat,
+                          invisible: Bool) -> some View {
+        let width = CGFloat(item.size.w) * unit + CGFloat(item.size.w - 1) * layout.gap
+        let height = item.size.height(rowH: cellH, gap: layout.gap)
+        let x = CGFloat(pos.col) * (unit + layout.gap)
+        let y = CGFloat(pos.row) * rowStep
+        return HubWidgetShell(item: item,
+                              subtitle: subtitle(for: item.kind),
+                              editing: editing,
+                              onOpen: { open(item.kind) },
+                              onCycleSize: { withAnimation(Motion.layout) { layoutStore.cycleSize(item.kind) } },
+                              onRemove: { withAnimation(Motion.layout) { layoutStore.remove(item.kind) } }) {
+            HubWidgetBody(item: item, onGo: onGo)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            HubResizeHandle(item: item, unit: unit, rowStep: rowStep) { size in
+                withAnimation(Motion.layout) { layoutStore.setSize(item.kind, size) }
             }
-            // 右下角拖拽调宽：拖过的格数即目标跨度，松手落定。
-            .overlay(alignment: .bottomTrailing) {
-                HubResizeHandle(item: item, cardWidth: geo.size.width, gap: layout.gap) { span in
-                    withAnimation(Motion.layout) { layoutStore.setSize(item.kind, span: span) }
+            .padding(7)
+        }
+        .frame(width: width, height: height)
+        .offset(x: x, y: y)
+        // 拖动中本体隐形但留着接手势（浮层在它上面动）；松手落定后原样显形。
+        .opacity(invisible ? 0 : 1)
+        .gesture(cardDrag(item: item, width: width, height: height, unit: unit, rowStep: rowStep))
+    }
+
+    /// 拖动中的浮层副本：位置 = 拿起时的槽位 + 指针位移，逐帧跟随。
+    private func floatingCard(_ item: HubWidgetItem, d: HubDragState, unit: CGFloat, rowStep: CGFloat) -> some View {
+        let width = CGFloat(item.size.w) * unit + CGFloat(item.size.w - 1) * layout.gap
+        let height = item.size.height(rowH: cellH, gap: layout.gap)
+        return HubWidgetShell(item: item,
+                              subtitle: subtitle(for: item.kind),
+                              editing: editing,
+                              lifted: true,
+                              onOpen: nil,
+                              onCycleSize: {},
+                              onRemove: {}) {
+            HubWidgetBody(item: item, onGo: onGo)
+        }
+        .frame(width: width, height: height)
+        .offset(x: d.originX + d.tx, y: d.originY + d.ty)
+        .zIndex(20)
+        .allowsHitTesting(false)
+    }
+
+    // MARK: 实时拖动换位
+
+    /// 动画触发条件（写在注释里备查）：
+    /// 1. 指针位移每帧直接赋给浮层 → 浮层连续跟随，不经过动画；
+    /// 2. 浮层中心跨过另一格的阈值 → 目标插入位变化 → withAnimation(Motion.layout)
+    ///    实时重排其余卡片（弹簧 0.34s），它们连续滑开让位；
+    /// 3. 松手 → 浮层用同一条弹簧回到自己（已重排后）的槽位，落定后浮层移除。
+    private func cardDrag(item: HubWidgetItem, width: CGFloat, height: CGFloat,
+                          unit: CGFloat, rowStep: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 6)
+            .onChanged { v in
+                if drag == nil {
+                    // 边界处理：右下角是「拖角调尺寸」手柄的地盘，
+                    // 从那里开始的拖动不做换位，避免一边变大一边跑。
+                    if v.startLocation.x > width - 26, v.startLocation.y > height - 26 { return }
+                    // 记下拿起那一刻的槽位与坐标（浮层的原点）。
+                    let flowPos = HubGrid.pack(layoutStore.items)
+                    guard let p = flowPos[item.kind.rawValue] else { return }
+                    drag = HubDragState(
+                        kind: item.kind,
+                        originCol: p.col, originRow: p.row,
+                        originX: CGFloat(p.col) * (unit + layout.gap),
+                        originY: CGFloat(p.row) * rowStep)
                 }
-                .padding(7)
+                guard drag?.kind == item.kind, drag?.settling != true else { return }
+                // 浮层逐帧跟指针：不包动画，直接赋值 —— 移动过程连续可见。
+                drag?.tx = v.translation.width
+                drag?.ty = v.translation.height
+                // 目标槽位变化 → 实时重排（其余卡片弹簧滑开）。
+                let target = targetIndex(for: item,
+                                         translation: v.translation,
+                                         unit: unit, rowStep: rowStep)
+                if let cur = layoutStore.items.firstIndex(where: { $0.kind == item.kind }),
+                   let dst = target, cur != dst {
+                    withAnimation(Motion.layout) { layoutStore.move(from: cur, to: dst) }
+                }
             }
+            .onEnded { _ in
+                settleDrag(unit: unit, rowStep: rowStep)
+            }
+    }
+
+    /// 拖动落定：浮层用弹簧滑回自己最终的槽位，落定后移除浮层、本体显形。
+    private func settleDrag(unit: CGFloat, rowStep: CGFloat) {
+        guard let d = drag, !d.settling else { return }
+        let fullPos = HubGrid.pack(layoutStore.items)
+        guard let p = fullPos[d.kind.rawValue] else { drag = nil; return }
+        let homeX = CGFloat(p.col) * (unit + layout.gap)
+        let homeY = CGFloat(p.row) * rowStep
+        withAnimation(Motion.layout) {
+            drag?.tx = homeX - d.originX
+            drag?.ty = homeY - d.originY
+            drag?.settling = true
         }
-        .frame(height: item.size.height(compact: layout.isCompact))
-        // 换跨度：宽度/高度由行布局动画，这里给卡片本体一个轻微的「落定」弹性。
-        .animation(Motion.layout, value: item.size)
-        .draggable(item.kind.rawValue) {
-            Text(item.kind.title)
-                .font(Type.caption)
-                .padding(6)
-                .background(Capsule().fill(Palette.accent.opacity(0.15)))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if drag?.kind == d.kind, drag?.settling == true { drag = nil }
         }
-        .dropDestination(for: String.self) { payload, _ in
-            guard let raw = payload.first,
-                  let kind = HubWidgetKind(rawValue: raw), kind != item.kind else { return false }
-            withAnimation(Motion.layout) { layoutStore.move(kind: kind, before: item.kind) }
-            return true
-        }
+    }
+
+    /// 目标插入位（在「其余卡片」的序列里数出来的下标）：
+    /// 把浮层当前悬停的格子换算成阅读顺序序号，数一数有几张卡排在它前面。
+    private func targetIndex(for item: HubWidgetItem,
+                             translation: CGSize,
+                             unit: CGFloat, rowStep: CGFloat) -> Int? {
+        guard let d = drag else { return nil }
+        let others = layoutStore.items.filter { $0.kind != item.kind }
+        guard !others.isEmpty else { return nil }
+        let cellX = unit + layout.gap
+        let tCol = max(0, min(HubGridPos.columns - item.size.w,
+                              d.originCol + Int((translation.width / cellX).rounded())))
+        let tRow = max(0, d.originRow + Int((translation.height / rowStep).rounded()))
+        let order = tRow * HubGridPos.columns + tCol
+        let pos = HubGrid.pack(others)
+        return others.filter { (pos[$0.kind.rawValue]?.order ?? .max) < order }.count
     }
 
     private func subtitle(for kind: HubWidgetKind) -> String {
