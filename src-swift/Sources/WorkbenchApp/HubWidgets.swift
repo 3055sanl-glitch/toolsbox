@@ -338,6 +338,9 @@ struct HubDragState: Equatable {
     var orderSnapshot: [HubWidgetKind] = []
     var tx: CGFloat = 0
     var ty: CGFloat = 0
+    /// 最近一次事件的位移增量：给浮层算「果冻挤压」的拉伸方向与幅度。
+    var vx: CGFloat = 0
+    var vy: CGFloat = 0
     /// true = 已松手，正在飞回槽位（期间不再吃位移输入）。
     var settling = false
 }
@@ -683,6 +686,35 @@ struct HubWidgetBody: View {
 
     // MARK: 便签
 
+    /// 便签首行的行内渲染：`**加粗**` 直接显示成粗体，列表符/表格等块级语法剥掉。
+    private func memoFirstLine(_ text: String) -> Text {
+        let first = text.split(separator: "\n").first.map(String.init) ?? "空白便签"
+        let body = first.trimmingCharacters(in: .whitespaces)
+        if body.hasPrefix("- ") || body.hasPrefix("• ") {
+            return inlineMemo(String(body.dropFirst(2)), prefix: "• ")
+        }
+        if let (_, rest) = numberedPrefix(body) {
+            return inlineMemo(rest, prefix: nil)
+        }
+        return inlineMemo(body, prefix: nil)
+    }
+
+    private func inlineMemo(_ text: String, prefix: String?) -> Text {
+        let pieces = MemoParser.inline(text)
+        let base = pieces.reduce(Text("")) { partial, piece in
+            partial + Text(piece.text).fontWeight(piece.bold ? .bold : .regular)
+        }
+        return (prefix.map { Text($0) } ?? Text("")).foregroundStyle(.tertiary) + base
+    }
+
+    private func numberedPrefix(_ line: String) -> (Int, String)? {
+        guard let re = try? NSRegularExpression(pattern: "^\\d{1,3}[.、)]\\s*(.+)$") else { return nil }
+        let range = NSRange(line.startIndex..., in: line)
+        guard let m = re.firstMatch(in: line, range: range), m.numberOfRanges == 3,
+              let body = Range(m.range(at: 2), in: line) else { return nil }
+        return (1, String(line[body]))
+    }
+
     private var memoBody: some View {
         let list = memos.memos.sorted { $0.updatedAt > $1.updatedAt }
         return Group {
@@ -697,7 +729,8 @@ struct HubWidgetBody: View {
                             RoundedRectangle(cornerRadius: 2, style: .continuous)
                                 .fill(memo.tint)
                                 .frame(width: 8, height: 8)
-                            Text(memo.text.split(separator: "\n").first.map(String.init) ?? "空白便签")
+                            // 首行按便签语法渲染：加粗显示成粗体，不吐「**」原文。
+                            memoFirstLine(memo.text)
                                 .font(Type.callout)
                                 .lineLimit(1)
                             Spacer(minLength: Space.xs)

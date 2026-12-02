@@ -469,13 +469,19 @@ extension Store {
         let replyId = "ai-" + UUID().uuidString
         let started = Date()
         var acc = ""
+        // 流式节流：每个 token 都全量重投影会把主线程刷爆 —— 打字、滚动全都卡死。
+        // 攒 120ms 刷一次气泡；流结束后无论如何再刷一次，保证最终内容完整。
+        var lastFlush = Date.distantPast
         do {
             let stream = try await AIChatAPI.stream(profile: profile, messages: wire)
             for try await delta in stream {
                 acc += delta
                 // 流式内容只活在内存里（日志只收最终消息），这样日志不会被几千个碎片撑爆。
-                aiDrafts[convId] = makeAIDraft(id: replyId, convId: convId, sender: profile.name, body: acc)
-                rebuildAIMessages(convId)
+                if Date().timeIntervalSince(lastFlush) >= 0.12 {
+                    lastFlush = Date()
+                    aiDrafts[convId] = makeAIDraft(id: replyId, convId: convId, sender: profile.name, body: acc)
+                    rebuildAIMessages(convId)
+                }
             }
             let final = acc.isEmpty ? "服务返回了空回复，稍后再试或换个问题。" : acc
             log.append(.assistantMessage, role: "assistant", sender: profile.name, text: final,

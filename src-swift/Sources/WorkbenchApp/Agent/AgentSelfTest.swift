@@ -1,4 +1,5 @@
 import Foundation
+import SwiftHarnessAgent
 
 // MARK: - 执行助手自测（`--agent-selftest`）
 //
@@ -38,8 +39,9 @@ final class MockProvider: LLMProvider {
     }
 
     func stream(profile: AIProfile, request: LLMRequest) -> AsyncThrowingStream<LLMStreamEvent, Error> {
-        // 摘要请求：压缩流程会走到这里
-        if request.system.contains("信息压缩") {
+        // 摘要请求：压缩流程会走到这里（vendored 压缩把提示词放在 user 消息里）
+        let allText = request.system + request.messages.map(\.content).joined(separator: "\n")
+        if allText.contains("信息压缩") {
             return text("摘要：目标是把 add 修好；已改 calc.py；测试通过；无剩余事项。")
         }
         // 子 Agent：只回结论，不再调工具
@@ -243,7 +245,8 @@ enum AgentSelfTest {
 
         """.write(to: root.appendingPathComponent("calc.py"), atomically: true, encoding: .utf8)
 
-        // 6) 完整循环
+        // 6) 完整循环：SwiftHarnessAgent 运行时 + App 工具/LLM 客户端适配器
+        //    （客户端走 ProfileLLMClient → MockProvider，工具走 AppToolAdapter → AgentToolbox）
         let mock = MockProvider()
         LLMRegistry.register(mock)
 
@@ -262,34 +265,101 @@ enum AgentSelfTest {
         var deniedOnce = false
         var planCount = 0
 
-        let hooks = AgentLoop.Hooks(
-            emit: { ev in
+        let autoEditPolicy = AgentPolicy(project: guardPaths, mode: .autoEdit)
+        let box = ToolResultBox()
+        let agentCtx = AgentContext(project: guardPaths, profile: profile)
+        let emit: @MainActor (AgentEvent) -> Void = { ev in
+            switch ev {
+            case .toolStarted(let c, _): events.append("start:\(c.name)")
+            case .toolFinished(let r): events.append("end:\(r.name):\(r.ok ? "ok" : "fail")")
+            case .planUpdated: planCount += 1
+            case .turnFinished(let t, _): finalText = t
+            case .failed(let m): finalText = "FAILED " + m
+            case .compacted: events.append("compacted")
+            default: break
+            }
+        }
+        let approve: @MainActor (AgentApproval) async -> AgentApprovalDecision = { req in
+            askedCount += 1
+            if req.risk == .high {
+                deniedOnce = true
+                return .deny("这条会删东西，别执行")
+            }
+            return .allowOnce
+        }
+        let specs = AgentToolbox.specs(allowSubagent: true)
+        let adapters: [any AgentTool] = specs.map { spec in
+            let schema = ((try? JSONSerialization.data(withJSONObject: spec.parameters))
+                .flatMap { String(data: $0, encoding: .utf8) }) ?? "{}"
+            return AppToolAdapter(name: spec.name,
+                                  description: spec.description,
+                                  argumentSchemaJSON: schema,
+                                  convId: "selftest",
+                                  box: box,
+                                  ctx: agentCtx,
+                                  policy: autoEditPolicy,
+                                  emit: emit,
+                                  approve: approve)
+        }
+        agentCtx.runSubagent = { desc, prompt, _ in
+            let readTools = adapters.filter { ["list_dir", "read_file", "grep", "glob"].contains($0.name) }
+            let child = AgentLoop(client: ProfileLLMClient(profile: profile),
+                                  modelName: profile.model,
+                                  tools: readTools,
+                                  initialHistory: [SwiftAISDK.LLMMessage.system(
+                                    AgentPrompts.system(profile: profile, root: root.path, depth: 1))],
+                                  config: AgentLoopConfig(maxSteps: 16,
+                                                          workingDirectory: root,
+                                                          allowedRoots: [root]))
+            do {
+                let result = try await child.run(userInput: "子任务：\(desc)\n\n\(prompt)")
+                return AgentToolResult(callId: "", name: "task", ok: true,
+                                       output: result.finalText, display: desc)
+            } catch {
+                return AgentToolResult(callId: "", name: "task", ok: false,
+                                       output: (error as? LocalizedError)?.errorDescription
+                                           ?? error.localizedDescription,
+                                       display: "失败")
+            }
+        }
+
+        let agent = AgentLoop(client: ProfileLLMClient(
+                                  profile: profile,
+                                  systemPrompt: AgentPrompts.system(
+                                      profile: profile, root: root.path, depth: 0,
+                                      workbench: WorkbenchTools.enabled)),
+                              modelName: profile.model,
+                              tools: adapters,
+                              initialHistory: [],
+                              anchorFirstUserMessage: false,
+                              config: AgentLoopConfig(maxSteps: 40,
+                                                      workingDirectory: root,
+                                                      allowedRoots: [root]))
+
+        do {
+            var stream = agent.runStream(userInput: "calc.py 里的 add 好像算错了，帮我修好并验证。")
+            for try await ev in stream {
                 switch ev {
-                case .toolStarted(let c, _): events.append("start:\(c.name)")
-                case .toolFinished(let r): events.append("end:\(r.name):\(r.ok ? "ok" : "fail")")
-                case .planUpdated: planCount += 1
-                case .turnFinished(let t, _): finalText = t
-                case .failed(let m): finalText = "FAILED " + m
-                case .compacted: events.append("compacted")
+                case .toolStarted(let use):
+                    emit(.toolStarted(AgentToolCall(id: use.id, name: use.name, arguments: use.argumentsJSON), .medium))
+                case .toolFinished(let result):
+                    let saved = await synthesizeDisplay(name: result.toolName,
+                                                        content: result.content, from: box)
+                    emit(.toolFinished(AgentToolResult(callId: result.toolUseID, name: result.toolName,
+                                                       ok: result.isError ? false : saved.ok,
+                                                       output: result.content,
+                                                       display: saved.display,
+                                                       meta: saved.meta, diff: saved.diff)))
+                case .completed(let r):
+                    emit(.turnFinished(text: r.finalText, steps: r.steps))
                 default: break
                 }
-            },
-            approve: { req in
-                askedCount += 1
-                if req.risk == .high {
-                    deniedOnce = true
-                    return .deny("这条会删东西，别执行")
-                }
-                return .allowOnce
-            })
-
-        let loop = AgentLoop(profile: profile,
-                             project: guardPaths,
-                             policy: policy,
-                             history: [],
-                             conversationId: "selftest",
-                             hooks: hooks)
-        await loop.run(userText: "calc.py 里的 add 好像算错了，帮我修好并验证。")
+            }
+        } catch is CancellationError {
+            emit(.failed("已取消"))
+        } catch {
+            emit(.failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription))
+        }
 
         check("循环跑完全部步骤", events.count >= 12, "\(events.count) 个工具事件")
         check("补丁被真正执行", events.contains("end:apply_patch:ok"))
@@ -304,27 +374,34 @@ enum AgentSelfTest {
         let fixed = (try? String(contentsOf: root.appendingPathComponent("calc.py"), encoding: .utf8)) ?? ""
         check("磁盘上的文件确实被修好", fixed.contains("return a + b"))
 
-        // 7) 上下文压缩
-        var longHistory: [LLMMessage] = []
+        // 7) 上下文压缩（vendored CompactionConfig + 中文摘要提示词）
+        var longHistory: [SwiftAISDK.LLMMessage] = []
         for i in 0..<30 {
-            longHistory.append(LLMMessage(role: .user, content: "第 \(i) 轮：" + String(repeating: "很长的背景说明。", count: 120)))
-            longHistory.append(LLMMessage(role: .assistant, content: "收到，继续。"))
+            longHistory.append(.user("第 \(i) 轮：" + String(repeating: "很长的背景说明。", count: 120)))
+            longHistory.append(.assistant("收到，继续。"))
         }
-        var compacted = false
         let mock2 = MockProvider()
         LLMRegistry.register(mock2)
         var small = profile
         small.agentContextTokens = 8_000
-        let loop2 = AgentLoop(profile: small,
-                              project: guardPaths,
-                              policy: policy,
-                              history: longHistory,
-                              conversationId: "selftest-compact",
-                              hooks: AgentLoop.Hooks(
-                                emit: { ev in if case .compacted = ev { compacted = true } },
-                                approve: { _ in .allowOnce }))
-        await loop2.run(userText: "继续。")
-        check("超预算触发上下文压缩", compacted)
+        var compaction = CompactionConfig()
+        compaction.modelContextWindow = 8_000
+        compaction.reserveTokens = 2_000
+        compaction.keepRecentTokens = 2_000
+        compaction.promptBuilder = { AgentCompactionPrompt.build($0) }
+        let loop2 = AgentLoop(client: ProfileLLMClient(profile: small),
+                              modelName: small.model,
+                              tools: [],
+                              initialHistory: longHistory,
+                              anchorFirstUserMessage: false,
+                              config: AgentLoopConfig(maxSteps: 8,
+                                                      workingDirectory: root,
+                                                      allowedRoots: [root],
+                                                      compaction: compaction))
+        _ = try? await loop2.run(userInput: "继续。")
+        let compactedSummary = await loop2.currentCompactionSummary()
+        check("超预算触发上下文压缩", compactedSummary != nil,
+              compactedSummary.map { String($0.prefix(30)) } ?? "nil")
 
         // 8) 会话恢复：日志 → LLMMessage 往返
         let logId = "selftest-" + UUID().uuidString.prefix(8)

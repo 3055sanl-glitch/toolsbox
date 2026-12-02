@@ -410,9 +410,15 @@ struct HubView: View {
     }
 
     /// 拖动中的浮层副本：位置 = 拿起时的槽位 + 指针位移，逐帧跟随。
+    /// 果冻挤压：放大一档 + 沿运动方向拉伸、垂直方向压扁（幅度随速度），
+    /// 松手落定时反向轻压一下再弹回 —— 被「捏起来」的实体感。
     private func floatingCard(_ item: HubWidgetItem, d: HubDragState, unit: CGFloat, rowStep: CGFloat) -> some View {
         let width = CGFloat(item.size.w) * unit + CGFloat(item.size.w - 1) * layout.gap
         let height = item.size.height(rowH: cellH, gap: layout.gap)
+        let speed = min(sqrt(d.vx * d.vx + d.vy * d.vy) / 2200, 0.055)
+        let horizontal = abs(d.vx) >= abs(d.vy)
+        let sx: CGFloat = d.settling ? 1.0 : 1.02 + (horizontal ? speed : -speed * 0.55)
+        let sy: CGFloat = d.settling ? 0.982 : 1.02 + (horizontal ? -speed * 0.55 : speed)
         return HubWidgetShell(item: item,
                               subtitle: subtitle(for: item.kind),
                               editing: editing,
@@ -424,6 +430,8 @@ struct HubView: View {
         }
         .frame(width: width, height: height)
         .offset(x: d.originX + d.tx, y: d.originY + d.ty)
+        .scaleEffect(x: sx, y: sy)
+        .animation(Motion.snap, value: d.settling)
         .zIndex(20)
         .allowsHitTesting(false)
     }
@@ -460,6 +468,9 @@ struct HubView: View {
                         orderSnapshot: layoutStore.items.map(\.kind))
                 }
                 guard drag?.kind == item.kind, drag?.settling != true else { return }
+                // 果冻挤压的输入：本次事件相对上次的位移增量（速度）。
+                drag?.vx = v.translation.width - (drag?.tx ?? 0)
+                drag?.vy = v.translation.height - (drag?.ty ?? 0)
                 // 浮层逐帧跟指针：不包动画，直接赋值 —— 移动过程连续可见。
                 drag?.tx = v.translation.width
                 drag?.ty = v.translation.height

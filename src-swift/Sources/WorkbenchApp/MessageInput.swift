@@ -130,7 +130,10 @@ struct MessageInput: NSViewRepresentable {
         tv.onSend = { context.coordinator.parent.onSubmit() }
         controller.textView = tv
 
-        if tv.string != text {
+        // 防重置：流式回复期间 SwiftUI 每秒重渲染很多次，若此时绑定值与文本框内容
+        // 有瞬时错位，直接 tv.string = text 会把用户正在打的字清掉、光标跳到末尾。
+        // 用户正在编辑（firstResponder）且差异来自他自己的键入时，以文本框为准。
+        if tv.string != text, text != context.coordinator.typedText {
             tv.string = text
             let end = (text as NSString).length
             tv.setSelectedRange(NSRange(location: end, length: 0))
@@ -143,6 +146,8 @@ struct MessageInput: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MessageInput
         weak var textView: ChatTextView?
+        /// 用户最后一次键入后的文本框内容：区分「自己打的字」与「外部改了绑定」。
+        var typedText: String = ""
 
         init(_ parent: MessageInput) {
             self.parent = parent
@@ -150,6 +155,7 @@ struct MessageInput: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let tv = notification.object as? NSTextView else { return }
+            typedText = tv.string
             if parent.text != tv.string {
                 parent.text = tv.string
             }

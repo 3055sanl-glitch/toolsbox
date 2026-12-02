@@ -66,7 +66,7 @@ final class Store: ObservableObject {
     /// 每个会话的计划清单（todo_write 维护）。
     @Published var agentTodos: [String: [AgentTodo]] = [:]
     /// 每个会话正在跑的循环；用户点「停」时取消。
-    var agentLoops: [String: AgentLoop] = [:]
+    var agentLoops: [String: HarnessTurn] = [:]
     /// 每个会话学会的权限规则（内存态，重启失效）。
     var agentPolicies: [String: AgentPolicy] = [:]
     /// 确认请求的挂起点。
