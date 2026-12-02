@@ -687,16 +687,20 @@ final class XhsWeb: NSObject {
         wv.navigationDelegate = guardObject
         wv.setValue(false, forKey: "drawsBackground")
 
-        let win = NSWindow(contentRect: NSRect(x: -8000, y: -8000, width: 1200, height: 1400),
+        let win = NSWindow(contentRect: NSRect(x: OffscreenPin.anchor.x, y: OffscreenPin.anchor.y,
+                                               width: 1200, height: 1400),
                            styleMask: [.borderless], backing: .buffered, defer: false)
         win.contentView = wv
         win.ignoresMouseEvents = true
         win.isReleasedWhenClosed = false
         // 离屏渲染窗口：藏掉，不进窗口菜单 / 调度中心。
         win.isExcludedFromWindowsMenu = true
-        win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .transient]
+        // fullScreenAuxiliary：进出全屏时不被当作主窗口的附属拖进空格；
+        // 主窗口全屏切换会把负坐标窗口钳回屏幕，钉子负责把它送回去（桌面弹网页就是那个坑）。
+        win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .transient, .fullScreenAuxiliary]
         win.animationBehavior = .none
         win.orderFrontRegardless()
+        OffscreenPin.attach(win)
         return (wv, win)
     }
 

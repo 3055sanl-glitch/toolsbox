@@ -4,42 +4,61 @@ import AppKit
 // MARK: - 中枢小组件：模型
 //
 // 设计对齐 iOS / macOS 的小组件：每个功能是一张不可再分的卡片，
-// 有「方形 / 长方形 / 大号」三种尺寸，可增删、可换尺寸、可拖动排序，
+// 网格一行**四格**，卡片可占 1~4 格，可增删、可换跨度、可拖动排序，
 // 布局落在 UserDefaults 里，重启后原样恢复。
 
-/// 小组件尺寸。
+/// 小组件尺寸 = 横向跨度（一行共四格）。
 enum HubWidgetSize: String, Codable, CaseIterable, Identifiable {
-    case square     // 半宽方块，两个一行
-    case wide       // 整行，矮
-    case tall       // 整行，高（放图表/长列表）
+    case s1, s2, s3, s4
 
     var id: String { rawValue }
 
-    var label: String {
+    /// 占几格（1~4）。
+    var span: Int {
         switch self {
-        case .square: return "方形"
-        case .wide: return "长方形"
-        case .tall: return "大号"
+        case .s1: return 1
+        case .s2: return 2
+        case .s3: return 3
+        case .s4: return 4
         }
     }
 
-    /// 占几列（网格固定两列）。
-    var columns: Int { self == .square ? 1 : 2 }
+    var label: String {
+        switch self {
+        case .s1: return "一格"
+        case .s2: return "两格"
+        case .s3: return "三格"
+        case .s4: return "整行"
+        }
+    }
 
     func height(compact: Bool) -> CGFloat {
         switch self {
-        case .square: return compact ? 150 : 160
-        case .wide: return compact ? 138 : 148
-        case .tall: return compact ? 296 : 330
+        case .s1: return compact ? 140 : 146
+        case .s2: return compact ? 148 : 158
+        case .s3: return compact ? 156 : 166
+        case .s4: return compact ? 296 : 322
         }
     }
 
-    /// 编辑态点一下轮换：方形 → 长方形 → 大号 → 方形。
+    /// 编辑态点一下轮换：一格 → 两格 → 三格 → 整行 → 一格。
     var next: HubWidgetSize {
         switch self {
-        case .square: return .wide
-        case .wide: return .tall
-        case .tall: return .square
+        case .s1: return .s2
+        case .s2: return .s3
+        case .s3: return .s4
+        case .s4: return .s1
+        }
+    }
+
+    /// 旧版三种尺寸的迁移映射：方形→两格、长方形→三格、大号→整行。
+    init?(legacyRaw raw: String) {
+        switch raw {
+        case "square": self = .s2
+        case "wide": self = .s3
+        case "tall": self = .s4
+        default:
+            if let s = HubWidgetSize(rawValue: raw) { self = s } else { return nil }
         }
     }
 }
@@ -47,7 +66,7 @@ enum HubWidgetSize: String, Codable, CaseIterable, Identifiable {
 /// 可添加的小组件种类。新增一个功能只要在这里加一个 case。
 enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
     case todo, feeds, memo, device, system
-    case weather, almanac
+    case weather
     case quick, monitor, watch, transfer, ai
 
     var id: String { rawValue }
@@ -60,7 +79,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .device: return "局域网"
         case .system: return "本机"
         case .weather: return "天气"
-        case .almanac: return "日期与黄历"
         case .quick: return "快捷入口"
         case .monitor: return "实时曲线"
         case .watch: return "一起看"
@@ -77,7 +95,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .device: return "同 Wi-Fi 下的其他设备"
         case .system: return "CPU / 内存 / 磁盘占用"
         case .weather: return "当前城市与温度"
-        case .almanac: return "今天的农历、宜与忌"
         case .quick: return "新建待办、写便签、传文件、一起看"
         case .monitor: return "近 90 秒曲线 + 每核占用"
         case .watch: return "局域网同看视频的房间状态"
@@ -94,7 +111,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .device: return .wifi
         case .system: return .cpu
         case .weather: return .weather
-        case .almanac: return .almanac
         case .quick: return .grid
         case .monitor: return .sparkles
         case .watch: return .play
@@ -111,7 +127,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .device: return Palette.online
         case .system: return Palette.info
         case .weather: return Palette.warn
-        case .almanac: return Palette.accent
         case .quick: return Palette.accent
         case .monitor: return Palette.info
         case .watch: return Palette.accent
@@ -123,20 +138,14 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
     /// 新建时的默认尺寸。
     var defaultSize: HubWidgetSize {
         switch self {
-        case .weather, .almanac, .watch, .transfer: return .square
-        case .monitor: return .tall
-        default: return .wide
+        case .weather, .watch, .transfer: return .s2
+        case .monitor: return .s4
+        default: return .s3
         }
     }
 
-    /// 允许的尺寸（有些内容只有整行才放得下）。
-    var allowedSizes: [HubWidgetSize] {
-        switch self {
-        case .weather, .almanac, .watch, .transfer: return [.square, .wide]
-        case .monitor: return [.tall, .wide]
-        default: return [.square, .wide, .tall]
-        }
-    }
+    /// 允许的尺寸：网格一行四格，所有组件都能在 1~4 格之间随意调。
+    var allowedSizes: [HubWidgetSize] { HubWidgetSize.allCases }
 }
 
 /// 布局里的一项。
@@ -192,22 +201,24 @@ final class HubLayoutStore: ObservableObject {
         return raws.compactMap { raw in
             guard let kind = HubWidgetKind(rawValue: raw.kind), !seen.contains(kind) else { return nil }
             seen.insert(kind)
-            let wanted = raw.size.flatMap(HubWidgetSize.init(rawValue:)) ?? kind.defaultSize
+            // 旧布局里的「square/wide/tall」按映射升级成新的格数；
+            // 已下架的 kind（黄历）在这里被跳过，改由页头承担。
+            let wanted = raw.size.flatMap(HubWidgetSize.init(legacyRaw:)) ?? kind.defaultSize
             return HubWidgetItem(kind, kind.allowedSizes.contains(wanted) ? wanted : kind.defaultSize)
         }
     }
 
-    /// 默认布局：先「与环境有关的两张小卡」，再三条内容主线，最后是随手可用的入口。
+    /// 默认布局：先「与环境有关的一张小卡」，再三条内容主线，最后是随手可用的入口。
+    /// （黄历不再占卡：挪到页头问候语的最右边。）
     static var defaultLayout: [HubWidgetItem] {
         [
-            HubWidgetItem(.weather, .square),
-            HubWidgetItem(.almanac, .square),
-            HubWidgetItem(.todo, .wide),
-            HubWidgetItem(.feeds, .wide),
-            HubWidgetItem(.memo, .wide),
-            HubWidgetItem(.device, .square),
-            HubWidgetItem(.system, .square),
-            HubWidgetItem(.quick, .wide)
+            HubWidgetItem(.weather, .s2),
+            HubWidgetItem(.todo, .s3),
+            HubWidgetItem(.feeds, .s3),
+            HubWidgetItem(.memo, .s3),
+            HubWidgetItem(.device, .s2),
+            HubWidgetItem(.system, .s2),
+            HubWidgetItem(.quick, .s3)
         ]
     }
 
@@ -277,42 +288,50 @@ final class HubLayoutStore: ObservableObject {
 
 // MARK: - 网格排版
 
-/// 一行的排布：方形两两并排，其余整行占满。
+/// 一行的排布：按跨度贪心装箱，一行最多四格，装不下就另起一行。
+/// 行内每个卡片的宽度 = 可用宽度 × (自己跨的格数 / 4)，剩余格数留白。
 enum HubRowPlan: Identifiable {
-    case single(HubWidgetItem)
-    case pair(HubWidgetItem, HubWidgetItem)
+    case row([HubWidgetItem])
 
     var id: String {
-        switch self {
-        case .single(let a): return "s-\(a.id)"
-        case .pair(let a, let b): return "p-\(a.id)-\(b.id)"
-        }
+        // 只按 kind 组行：换跨度时行的身份尽量稳定，宽度/高度才能平滑动画。
+        "r-" + items.map(\.id).joined(separator: "_")
     }
 
     var items: [HubWidgetItem] {
         switch self {
-        case .single(let a): return [a]
-        case .pair(let a, let b): return [a, b]
+        case .row(let list): return list
         }
     }
 
-    /// 贪心打包：相邻的两个方形合成一行，其它各自一行。
+    /// 行高 = 行内最高的那张卡。
+    func height(compact: Bool) -> CGFloat {
+        items.map { $0.size.height(compact: compact) }.max() ?? 160
+    }
+
+    /// 行内各卡宽度：按格数等分可用宽度（gap 由外面的布局扣掉）。
+    func widths(in available: CGFloat, gap: CGFloat) -> [CGFloat] {
+        let gaps = gap * CGFloat(max(items.count - 1, 0))
+        let usable = max(available - gaps, 0)
+        return items.map { usable * CGFloat($0.size.span) / 4 }
+    }
+
+    /// 贪心装箱：跨度加起来不超过四格就并排，否则另起一行。
     static func plan(_ items: [HubWidgetItem]) -> [HubRowPlan] {
         var out: [HubRowPlan] = []
-        var pending: HubWidgetItem?
+        var pending: [HubWidgetItem] = []
+        var used = 0
         for item in items {
-            if item.size == .square {
-                if let p = pending {
-                    out.append(.pair(p, item))
-                    pending = nil
-                } else {
-                    pending = item
-                }
-            } else {
-                out.append(.single(item))
+            let span = item.size.span
+            if used + span > 4, !pending.isEmpty {
+                out.append(.row(pending))
+                pending = []
+                used = 0
             }
+            pending.append(item)
+            used += span
         }
-        if let p = pending { out.append(.single(p)) }
+        if !pending.isEmpty { out.append(.row(pending)) }
         return out
     }
 }
@@ -525,8 +544,10 @@ struct HubWidgetBody: View {
     @ObservedObject private var memos = MemoStore.shared
     @ObservedObject private var watch = WatchSession.shared
 
-    private var tall: Bool { item.size == .tall }
-    private var square: Bool { item.size == .square }
+    /// 整行大卡（可放图表 / 长列表）。
+    private var tall: Bool { item.size == .s4 }
+    /// 小卡（一格 / 两格）：内容要收着排。
+    private var square: Bool { item.size.span <= 2 }
 
     var body: some View {
         Group {
@@ -537,7 +558,6 @@ struct HubWidgetBody: View {
             case .device: deviceBody
             case .system: systemBody
             case .weather: weatherBody
-            case .almanac: AlmanacWidgetBody(square: square)
             case .quick: quickBody
             case .monitor: monitorBody
             case .watch: watchBody
@@ -912,11 +932,11 @@ struct HubWidgetBody: View {
     }
 }
 
-// MARK: - 黄历（自己拉一次数据）
+// MARK: - 黄历（页头右上角的小块）
 
-/// 日期 + 农历 + 宜忌。日期/黄历从协作页搬到这里后，就靠这张卡承担。
-private struct AlmanacWidgetBody: View {
-    let square: Bool
+/// 日期 + 农历 + 宜忌，贴在页头问候区的最右边。
+/// 不再是一张小组件：这信息一眼看过就够，不值得占一格卡位。
+struct HeaderAlmanacChip: View {
     @EnvironmentObject private var store: Store
     @State private var data: AlmanacData?
     @State private var failed = false
@@ -927,50 +947,45 @@ private struct AlmanacWidgetBody: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.s) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(TodayBadge.dateText(Date()))
-                    .font(.system(size: square ? 13 : 14, weight: .semibold))
-                    .lineLimit(1)
-                if let d = data {
-                    Text("农历 \(d.lunar)\(d.ganZhi.isEmpty ? "" : " · \(d.ganZhi)")")
-                        .font(Type.caption)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                } else if failed {
-                    Text("黄历暂时读不到").font(Type.caption).foregroundStyle(.tertiary)
-                } else {
-                    Text("读取农历…").font(Type.caption).foregroundStyle(.tertiary)
-                }
-            }
+        VStack(alignment: .trailing, spacing: 3) {
+            Text(TodayBadge.dateText(Date()))
+                .font(.system(size: 12.5, weight: .semibold))
+                .lineLimit(1)
 
             if let d = data {
-                VStack(alignment: .leading, spacing: 5) {
-                    sideRow("宜", color: Palette.online, items: d.yi)
-                    if !square {
-                        sideRow("忌", color: Palette.danger, items: d.ji)
-                    }
+                Text("农历 \(d.lunar)\(d.ganZhi.isEmpty ? "" : " · \(d.ganZhi)")")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    sideTag("宜", color: Palette.online, items: d.yi)
+                    sideTag("忌", color: Palette.danger, items: d.ji)
                 }
-                .padding(.top, 2)
+            } else if failed {
+                Text("黄历暂时读不到")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+            } else {
+                Text("读取农历…")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
             }
-            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .trailing)
         .task { await load() }
     }
 
-    private func sideRow(_ title: String, color: Color, items: [String]) -> some View {
-        HStack(spacing: 6) {
+    private func sideTag(_ title: String, color: Color, items: [String]) -> some View {
+        HStack(spacing: 4) {
             Text(title)
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 15, height: 15)
-                .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(color.opacity(0.9)))
-            Text(items.isEmpty ? "无" : items.prefix(square ? 3 : 5).joined(separator: "  "))
-                .font(Type.caption)
+                .frame(width: 14, height: 14)
+                .background(RoundedRectangle(cornerRadius: 3.5, style: .continuous).fill(color.opacity(0.85)))
+            Text(items.isEmpty ? "无" : items.prefix(3).joined(separator: " "))
+                .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-            Spacer(minLength: 0)
         }
     }
 

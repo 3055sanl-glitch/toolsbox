@@ -213,6 +213,19 @@ enum FeedPlanSelfTest {
               parsed.last?.size.rawValue ?? "nil")
         check("重复项只保留第一个", parsed.filter { $0.kind == .todo }.count == 1)
 
+        // v6.27：旧三种尺寸升级映射到新的四格跨度（square→两格 / wide→三格 / tall→整行）
+        let legacySizesJSON = #"""
+        [{"kind":"todo","size":"square"},{"kind":"feeds","size":"wide"},{"kind":"memo","size":"tall"}]
+        """#.data(using: .utf8)!
+        let legacyParsed = HubLayoutStore.decode(legacySizesJSON)
+        check("旧尺寸映射：square→两格", legacyParsed.first?.size == .s2,
+              legacyParsed.first?.size.rawValue ?? "nil")
+        check("旧尺寸映射：wide→三格", legacyParsed.dropFirst().first?.size == .s3,
+              legacyParsed.dropFirst().first?.size.rawValue ?? "nil")
+        check("旧尺寸映射：tall→整行", legacyParsed.last?.size == .s4,
+              legacyParsed.last?.size.rawValue ?? "nil")
+        check("跨度都在 1~4 之间", legacyParsed.allSatisfy { (1...4).contains($0.size.span) })
+
         // 实况片段下载链路（可选，需要真实直链）
         if let raw = ProcessInfo.processInfo.environment["WB_LIVE_URL"], let url = URL(string: raw) {
             let local = await LiveClipCache.shared.local(for: url)

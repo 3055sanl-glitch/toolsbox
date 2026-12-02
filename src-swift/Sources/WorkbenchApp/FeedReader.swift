@@ -63,48 +63,9 @@ final class FeedReaderModel: ObservableObject {
             return
         }
 
-        // 3) 图集 / 实况：必须在「直链」之前判断。
-        //    老缓存里图集也带着 mediaURL，而那个地址其实是抖音的背景音乐 mp3，
-        //    先走直链就会把一首歌当视频播：黑屏、只有声音 —— 实况「打不开」就是这么来的。
-        //    判定放宽一档：多图必然是图集；单图才可能是视频的封面兜底。
-        let looksLikeAlbum = item.media == .images || item.gallery.count > 1
-        if looksLikeAlbum, !item.gallery.isEmpty {
-            let imgs = item.gallery.compactMap { FeedURL.url($0) }
-            if !imgs.isEmpty {
-                plan = .images(imgs, live: Self.alignedLive(item))
-                note = ""
-                return
-            }
-        }
-
-        // 4) 抓作品时已经带回来了直链
-        if item.media != .images, let raw = item.mediaURL, let url = URL(string: raw) {
-            plan = .video(VideoSource(video: url,
-                                      audio: [],
-                                      referer: item.platform == .bilibili
-                                          ? "https://www.bilibili.com" : "https://www.douyin.com/",
-                                      label: "直链"))
-            return
-        }
-
-        // 5) 抖音视频：列表接口不再给 play_addr，点开时去分享页现取一次。
-        //    图集 / 实况（aweme_type 68/150/2）在抓取阶段就分流成 images，不会走到这里。
-        if item.platform == .douyin, item.media == .video {
-            note = "正在解析抖音视频地址…"
-            if let id = Self.awemeID(item), let raw = await DouyinWeb.shared.playURL(awemeID: id) {
-                if let url = URL(string: raw) {
-                    plan = .video(VideoSource(video: url, audio: [],
-                                              referer: "https://www.iesdouyin.com/",
-                                              label: "直链"))
-                    note = ""
-                    return
-                }
-            }
-            note = "这条视频暂时取不到直链，可回原站观看。"
-        }
-
-        // 6) 小红书：优先本地读全文 —— 详情能拿到整组图片、动图（实况）与视频直链，
-        //    不再把用户丢进网页里看（图片笔记尤其受益：列表只给一张封面）。
+        // 3) 小红书：**必须先于图集判断**。列表抓取会给每篇笔记一张封面（gallery=[cover]），
+        //    旧顺序里图集分支先命中，视频帖永远停在封面图上 ——「打开是图片」就是这么来的。
+        //    现在一律先读笔记详情：能同时拿到视频直链与整组图，拿到哪个用哪个。
         if item.platform == .xiaohongshu, let url = URL(string: item.link), url.isWebLink {
             // 只有真正指向「某篇笔记」的链接才值得开详情页；
             // 列表没解析出 note_id 时 link 会退回主页，去读主页只会白等十几秒。
@@ -141,6 +102,45 @@ final class FeedReaderModel: ObservableObject {
                 return
             }
             note = "小红书笔记需要登录才能读全文。"
+        }
+
+        // 4) 图集 / 实况：多图必然是图集；单图才可能是视频的封面兜底。
+        //    老缓存里图集也带着 mediaURL，而那个地址其实是抖音的背景音乐 mp3，
+        //    先走直链就会把一首歌当视频播：黑屏、只有声音 —— 实况「打不开」就是这么来的。
+        let looksLikeAlbum = item.media == .images || item.gallery.count > 1
+        if looksLikeAlbum, !item.gallery.isEmpty {
+            let imgs = item.gallery.compactMap { FeedURL.url($0) }
+            if !imgs.isEmpty {
+                plan = .images(imgs, live: Self.alignedLive(item))
+                note = ""
+                return
+            }
+        }
+
+        // 5) 抓作品时已经带回来了直链
+        if item.media != .images, let raw = item.mediaURL, let url = URL(string: raw) {
+            plan = .video(VideoSource(video: url,
+                                      audio: [],
+                                      referer: item.platform == .bilibili
+                                          ? "https://www.bilibili.com" : "https://www.douyin.com/",
+                                      label: "直链"))
+            return
+        }
+
+        // 6) 抖音视频：列表接口不再给 play_addr，点开时去分享页现取一次。
+        //    图集 / 实况（aweme_type 68/150/2）在抓取阶段就分流成 images，不会走到这里。
+        if item.platform == .douyin, item.media == .video {
+            note = "正在解析抖音视频地址…"
+            if let id = Self.awemeID(item), let raw = await DouyinWeb.shared.playURL(awemeID: id) {
+                if let url = URL(string: raw) {
+                    plan = .video(VideoSource(video: url, audio: [],
+                                              referer: "https://www.iesdouyin.com/",
+                                              label: "直链"))
+                    note = ""
+                    return
+                }
+            }
+            note = "这条视频暂时取不到直链，可回原站观看。"
         }
 
         // 7) 图集兜底：media 不是 images 但带了图（老缓存 / 外部源），也直接看

@@ -304,6 +304,8 @@ enum Motion {
     static let soft = Animation.easeInOut(duration: 0.18)
     /// 平滑弹性：卡片成型、面板出入这类大面积形变（比 easeInOut 更跟手）。
     static let smooth = Animation.spring(response: 0.34, dampingFraction: 0.9, blendDuration: 0.08)
+    /// 布局重排：小组件换跨度 / 增删排序时的整片位移，稍慢一拍、收得干净。
+    static let layout = Animation.spring(response: 0.38, dampingFraction: 0.88, blendDuration: 0.1)
 }
 
 // MARK: - 自适应布局参数

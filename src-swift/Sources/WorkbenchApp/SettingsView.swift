@@ -180,8 +180,8 @@ struct SettingsDetail: View {
                 RowDivider()
                 HStack(spacing: 11) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("天气与日期黄历").font(.system(size: 12.5, weight: .medium))
-                        Text("这两个是中枢小组件：首页右上角「编辑」里可换尺寸、移除或重新添加。")
+                        Text("天气小组件 · 黄历在页头").font(.system(size: 12.5, weight: .medium))
+                        Text("天气是中枢小组件：首页右上角「编辑」里可换跨度、移除或重新添加；日期与黄历固定显示在中枢页头问候区的最右边。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

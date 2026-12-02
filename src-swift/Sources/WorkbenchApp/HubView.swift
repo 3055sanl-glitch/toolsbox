@@ -58,7 +58,7 @@ struct HubView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .hubMoveWidget)) { note in
             guard let payload = note.object as? (HubWidgetKind, Int) else { return }
-            withAnimation(Motion.snap) { layoutStore.move(payload.0, by: payload.1) }
+            withAnimation(Motion.layout) { layoutStore.move(payload.0, by: payload.1) }
         }
         .sheet(isPresented: $picking) {
             HubWidgetPicker()
@@ -73,6 +73,11 @@ struct HubView: View {
             VStack(alignment: .leading, spacing: Space.m) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(greeting).font(Type.display)
+                    // 问候语下面先来一句按时间段变的贴心话，再接诗词。
+                    Text(warmLine)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     // 诗词常驻在问候语下面（不再单独占一张卡）。
                     // 一行诗比一张卡轻得多，也让页头有「人味」。
                     if showPoem, !store.poem.isEmpty {
@@ -95,37 +100,46 @@ struct HubView: View {
                 }
             }
             Spacer(minLength: Space.l)
-            HStack(spacing: Space.s) {
-                Button {
-                    withAnimation(Motion.snap) { editing.toggle() }
-                    if !editing { picking = false }
-                } label: {
-                    HStack(spacing: 4) {
-                        Icon.settings.body(size: 9)
-                        Text(editing ? "完成" : "编辑")
-                            .font(Type.caption)
+            // 右侧一列：编辑/添加按钮在上，黄历小块贴在诗句那一行的最右边。
+            VStack(alignment: .trailing, spacing: Space.m) {
+                HStack(spacing: Space.s) {
+                    Button {
+                        withAnimation(Motion.snap) { editing.toggle() }
+                        if !editing { picking = false }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Icon.settings.body(size: 9)
+                            Text(editing ? "完成" : "编辑")
+                                .font(Type.caption)
+                        }
+                        .padding(.horizontal, Space.m)
+                        .frame(height: 24)
+                        .background(Capsule().fill(editing ? Palette.accent.opacity(0.16)
+                                                          : Color.primary.opacity(0.05)))
+                        .foregroundStyle(editing ? Palette.accent : Color.secondary)
+                        .contentShape(Capsule())
                     }
-                    .padding(.horizontal, Space.m)
-                    .frame(height: 24)
-                    .background(Capsule().fill(editing ? Palette.accent.opacity(0.16)
-                                                      : Color.primary.opacity(0.05)))
-                    .foregroundStyle(editing ? Palette.accent : Color.secondary)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .help(editing ? "退出编辑" : "编辑中枢布局：换尺寸、删除、拖动排序")
+                    .buttonStyle(.plain)
+                    .help(editing ? "退出编辑" : "编辑中枢布局：换尺寸、删除、拖动排序")
 
-                Button { picking = true } label: {
-                    Icon.plus.body(size: 10)
-                        .foregroundStyle(Palette.accent)
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Palette.accent.opacity(0.12)))
-                        .contentShape(Circle())
+                    Button { picking = true } label: {
+                        Icon.plus.body(size: 10)
+                            .foregroundStyle(Palette.accent)
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(Palette.accent.opacity(0.12)))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("添加小组件")
                 }
-                .buttonStyle(.plain)
-                .help("添加小组件")
+                .padding(.top, 4)
+
+                HeaderAlmanacChip()
+                    .environmentObject(store)
+                    .frame(maxWidth: 250)
+                    .padding(.top, 2)
             }
-            .padding(.top, 4)
+            .frame(maxWidth: 260)
         }
         .padding(.bottom, Space.xs)
     }
@@ -184,17 +198,21 @@ struct HubView: View {
         Circle().fill(Color.primary.opacity(0.22)).frame(width: 2.5, height: 2.5)
     }
 
-    private var greeting: String {
+    /// 按时间段分的问候 + 一句贴心话：深夜不再是干巴巴的「夜深了」。
+    private var dayPhase: (title: String, warm: String) {
         switch Calendar.current.component(.hour, from: Date()) {
-        case 5..<11: return "早上好"
-        case 11..<14: return "中午好"
-        case 14..<18: return "下午好"
-        case 18..<23: return "晚上好"
-        default: return "夜深了"
+        case 5..<11: return ("早上好", "新的一天，慢慢来，不着急。")
+        case 11..<14: return ("中午好", "忙了一上午，记得好好吃饭。")
+        case 14..<18: return ("下午好", "泡杯茶，让节奏慢下来。")
+        case 18..<23: return ("晚上好", "今天辛苦了，做点喜欢的事吧。")
+        default: return ("夜深了", "放下一天的疲惫，早点休息。")
         }
     }
 
-    // MARK: 小组件网格
+    private var greeting: String { dayPhase.title }
+    private var warmLine: String { dayPhase.warm }
+
+    // MARK: 小组件网格（一行四格）
 
     private var grid: some View {
         VStack(spacing: layout.gap) {
@@ -202,23 +220,22 @@ struct HubView: View {
                 rowView(row)
             }
         }
+        // 增删、排序、换跨度时的整体重排都交给这一条动画。
+        .animation(Motion.layout, value: layoutStore.items)
     }
 
     @ViewBuilder
     private func rowView(_ row: HubRowPlan) -> some View {
-        switch row {
-        case .single(let item):
+        GeometryReader { geo in
+            let widths = row.widths(in: geo.size.width, gap: layout.gap)
             HStack(spacing: layout.gap) {
-                widgetView(item)
-                // 方形单占一行时留出半格：不让它被拉成整行（否则和长方形没区别）。
-                if item.size == .square { Color.clear.frame(maxWidth: .infinity) }
-            }
-        case .pair(let a, let b):
-            HStack(spacing: layout.gap) {
-                widgetView(a)
-                widgetView(b)
+                ForEach(Array(row.items.enumerated()), id: \.element) { idx, item in
+                    widgetView(item)
+                        .frame(width: idx < widths.count ? widths[idx] : 0)
+                }
             }
         }
+        .frame(height: row.height(compact: layout.isCompact))
     }
 
     private func widgetView(_ item: HubWidgetItem) -> some View {
@@ -226,12 +243,13 @@ struct HubView: View {
                        subtitle: subtitle(for: item.kind),
                        editing: editing,
                        onOpen: { open(item.kind) },
-                       onCycleSize: { withAnimation(Motion.snap) { layoutStore.cycleSize(item.kind) } },
-                       onRemove: { withAnimation(Motion.snap) { layoutStore.remove(item.kind) } }) {
+                       onCycleSize: { withAnimation(Motion.layout) { layoutStore.cycleSize(item.kind) } },
+                       onRemove: { withAnimation(Motion.layout) { layoutStore.remove(item.kind) } }) {
             HubWidgetBody(item: item, onGo: onGo)
         }
-        .frame(maxWidth: .infinity)
         .frame(height: item.size.height(compact: layout.isCompact))
+        // 换跨度：宽度/高度由行布局动画，这里给卡片本体一个轻微的「落定」弹性。
+        .animation(Motion.layout, value: item.size)
         .draggable(item.kind.rawValue) {
             Text(item.kind.title)
                 .font(Type.caption)
@@ -241,7 +259,7 @@ struct HubView: View {
         .dropDestination(for: String.self) { payload, _ in
             guard let raw = payload.first,
                   let kind = HubWidgetKind(rawValue: raw), kind != item.kind else { return false }
-            withAnimation(Motion.snap) { layoutStore.move(kind: kind, before: item.kind) }
+            withAnimation(Motion.layout) { layoutStore.move(kind: kind, before: item.kind) }
             return true
         }
     }
@@ -271,7 +289,7 @@ struct HubView: View {
         case .watch: onGo(.watch)
         case .transfer: onGo(.transfer)
         case .weather: store.requestedTab = .settings
-        case .almanac, .quick:
+        case .quick:
             break   // 本身就是内容，不跳转
         }
     }
@@ -280,12 +298,12 @@ struct HubView: View {
 
     private var editFooter: some View {
         HStack(spacing: Space.m) {
-            Text("拖动卡片可排序 · 左上角胶囊换尺寸 · 右上角叉号删除")
+            Text("拖动卡片可排序 · 左上角胶囊换跨度（一格～整行） · 右上角叉号删除")
                 .font(Type.caption)
                 .foregroundStyle(.tertiary)
             Spacer(minLength: Space.m)
             Button {
-                withAnimation(Motion.snap) { layoutStore.reset() }
+                withAnimation(Motion.layout) { layoutStore.reset() }
             } label: {
                 Text("恢复默认布局")
                     .font(Type.caption)
@@ -360,7 +378,7 @@ struct HubWidgetPicker: View {
                     .foregroundStyle(.tertiary)
                 Spacer()
                 Button("恢复默认布局") {
-                    withAnimation(Motion.snap) { layoutStore.reset() }
+                    withAnimation(Motion.layout) { layoutStore.reset() }
                 }
                 .buttonStyle(.plain)
                 .font(Type.caption)
@@ -373,7 +391,7 @@ struct HubWidgetPicker: View {
 
     private func tile(_ kind: HubWidgetKind) -> some View {
         Button {
-            withAnimation(Motion.snap) { layoutStore.add(kind) }
+            withAnimation(Motion.layout) { layoutStore.add(kind) }
         } label: {
             HStack(alignment: .top, spacing: Space.m) {
                 ZStack {

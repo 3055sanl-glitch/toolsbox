@@ -225,6 +225,9 @@ struct ContentView: View {
                 detailPane
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Palette.content(scheme))
+                    // 页级切换：轻淡入 + 轻微上浮，跟侧栏选中态同一套节奏。
+                    .transition(.opacity.combined(with: .offset(y: 8)))
+                    .animation(Motion.smooth, value: tab)
             }
             .ignoresSafeArea(.container, edges: .top)
         }

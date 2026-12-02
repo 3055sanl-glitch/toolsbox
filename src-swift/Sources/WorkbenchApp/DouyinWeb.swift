@@ -941,15 +941,17 @@ final class DouyinWeb: NSObject {
         wv.navigationDelegate = schemeGuard
         wv.setValue(false, forKey: "drawsBackground")
 
-        let win = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: size.width, height: size.height),
+        let win = NSWindow(contentRect: NSRect(x: OffscreenPin.anchor.x, y: OffscreenPin.anchor.y,
+                                               width: size.width, height: size.height),
                            styleMask: [.borderless], backing: .buffered, defer: false)
         win.contentView = wv
         win.ignoresMouseEvents = true
         win.isReleasedWhenClosed = false
         win.isExcludedFromWindowsMenu = true
-        win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .transient]
+        win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .transient, .fullScreenAuxiliary]
         win.animationBehavior = .none
         win.orderFrontRegardless()
+        OffscreenPin.attach(win)
 
         desktopView = wv
         desktopHost = win
@@ -979,7 +981,8 @@ final class DouyinWeb: NSObject {
         wv.navigationDelegate = schemeGuard
         wv.setValue(false, forKey: "drawsBackground")
 
-        let win = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: size.width, height: size.height),
+        let win = NSWindow(contentRect: NSRect(x: OffscreenPin.anchor.x, y: OffscreenPin.anchor.y,
+                                               width: size.width, height: size.height),
                            styleMask: [.borderless], backing: .buffered, defer: false)
         win.contentView = wv
         win.ignoresMouseEvents = true
@@ -987,10 +990,11 @@ final class DouyinWeb: NSObject {
         // 这个窗口只是为了「让页面真的渲染」，不该出现在调度中心、窗口菜单或 Cmd+` 里，
         // 否则调试时看上去像开了好几个窗口。
         win.isExcludedFromWindowsMenu = true
-        win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .transient]
+        win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .transient, .fullScreenAuxiliary]
         win.animationBehavior = .none
         // 完全隐藏的 WebView 会被节流，脚本跑不动；放在屏幕外但让它真实渲染。
         win.orderFrontRegardless()
+        OffscreenPin.attach(win)
 
         webView = wv
         host = win
