@@ -1,3 +1,4 @@
+import CoreKit
 import AVFoundation
 import AppKit
 import Foundation
@@ -237,21 +238,36 @@ enum FeedPlanSelfTest {
               clamped[0].rawValue + "/" + clamped[2].rawValue)
 
         // v6.29：货架式装箱 —— 竖两行的卡要占住下一行，后面的卡能绕开空位
-        let packed = HubGrid.pack([
-            HubWidgetItem(.weather, HubWidgetSize(w: 2, h: 2)),
-            HubWidgetItem(.todo, HubWidgetSize(w: 2, h: 1)),
-            HubWidgetItem(.feeds, HubWidgetSize(w: 2, h: 1))
-        ])
-        check("装箱：2×2 占左上，右侧顺延", packed["weather"] == HubGridPos(col: 0, row: 0)
-              && packed["todo"] == HubGridPos(col: 2, row: 0),
-              packed.map { "\($0.key)@\($0.value.col),\($0.value.row)" }.sorted().joined(separator: " "))
-        check("装箱：被 2×2 挡住的位置绕到下一行右侧", packed["feeds"] == HubGridPos(col: 2, row: 1),
-              packed["feeds"].map { "\($0.col),\($0.row)" } ?? "nil")
-        let packedFull = HubGrid.pack([
-            HubWidgetItem(.todo, HubWidgetSize(w: 4, h: 1)),
-            HubWidgetItem(.weather, HubWidgetSize(w: 2, h: 2))
-        ])
-        check("装箱：整行卡占满一行，下一张下移", packedFull["weather"] == HubGridPos(col: 0, row: 1))
+        let tile22 = HubWidgetItem(.memo, HubWidgetSize(w: 2, h: 2))
+        let tileTodo = HubWidgetItem(.todo, HubWidgetSize(w: 2, h: 1))
+        let tileFeeds = HubWidgetItem(.feeds, HubWidgetSize(w: 2, h: 1))
+        let packed = HubGrid.pack([tile22, tileTodo, tileFeeds])
+        let memoOK = packed["memo"] == HubGridPos(col: 0, row: 0)
+        let todoOK = packed["todo"] == HubGridPos(col: 2, row: 0)
+        let packedText = packed
+            .map { "\($0.key)@\($0.value.col),\($0.value.row)" }
+            .sorted()
+            .joined(separator: " ")
+        check("装箱：2×2 占左上，右侧顺延", memoOK && todoOK, packedText)
+        let feedsPos = packed["feeds"]
+        check("装箱：被 2×2 挡住的位置绕到下一行右侧", feedsPos == HubGridPos(col: 2, row: 1),
+              feedsPos.map { "\($0.col),\($0.row)" } ?? "nil")
+        let tileFull = HubWidgetItem(.todo, HubWidgetSize(w: 4, h: 1))
+        let packedFull = HubGrid.pack([tileFull, tile22])
+        check("装箱：整行卡占满一行，下一张下移", packedFull["memo"] == HubGridPos(col: 0, row: 1))
+
+        // v6.30：排版内核已下沉 CoreKit（纯逻辑层）。壳层与内核同源，直接断言内核行为。
+        let clampedCore = CoreGrid.clampSize(w: 9, h: 5)
+        check("CoreKit 钳制：9×5 → 4×1", clampedCore.w == 4 && clampedCore.h == 1,
+              "\(clampedCore.w)x\(clampedCore.h)")
+        let coreA = CoreGrid.Tile(id: "a", w: 2, h: 2)
+        let coreB = CoreGrid.Tile(id: "b", w: 2, h: 1)
+        let coreC = CoreGrid.Tile(id: "c", w: 2, h: 1)
+        let corePack = CoreGrid.pack([coreA, coreB, coreC])
+        let coreAOK = corePack["a"] == HubGridPos(col: 0, row: 0)
+        let coreCOK = corePack["c"] == HubGridPos(col: 2, row: 1)
+        check("CoreKit 装箱与壳层同源", coreAOK && coreCOK,
+              corePack.map { "\($0.key)@\($0.value.col),\($0.value.row)" }.sorted().joined(separator: " "))
 
         // 实况片段下载链路（可选，需要真实直链）
         if let raw = ProcessInfo.processInfo.environment["WB_LIVE_URL"], let url = URL(string: raw) {

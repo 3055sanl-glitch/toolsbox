@@ -1,3 +1,4 @@
+import CoreKit
 import SwiftUI
 import AppKit
 
@@ -53,7 +54,9 @@ struct HubView: View {
         .scrollIndicators(.hidden)
         .task { await reload() }
         // 中枢要显示 CPU/内存/磁盘，必须让采样器跑起来；离开中枢就停，省电。
-        .onAppear { monitor.start() }
+        .onAppear { monitor.start(); ensureWarmLine() }
+        // 每分钟看一眼时段变没变；没变不换句，避免随机句自己抖。
+        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in ensureWarmLine() }
         .onDisappear { monitor.stop() }
         .onReceive(NotificationCenter.default.publisher(for: .todoChangedRemote)) { _ in
             Task { await reload() }
@@ -202,19 +205,68 @@ struct HubView: View {
         Circle().fill(Color.primary.opacity(0.22)).frame(width: 2.5, height: 2.5)
     }
 
-    /// 按时间段分的问候 + 一句贴心话：深夜不再是干巴巴的「夜深了」。
-    private var dayPhase: (title: String, warm: String) {
+    /// 按时间段分问候 + 一池贴心话（随机出一句，衔接问候语气）。
+    /// 独立天气卡已下架：天气直接并进问候语（「晚上好，当前所在 xx 天气 0°」）。
+    private var dayPhase: (title: String, warms: [String]) {
         switch Calendar.current.component(.hour, from: Date()) {
-        case 5..<11: return ("早上好", "新的一天，慢慢来，不着急。")
-        case 11..<14: return ("中午好", "忙了一上午，记得好好吃饭。")
-        case 14..<18: return ("下午好", "泡杯茶，让节奏慢下来。")
-        case 18..<23: return ("晚上好", "今天辛苦了，做点喜欢的事吧。")
-        default: return ("夜深了", "放下一天的疲惫，早点休息。")
+        case 5..<11: return ("早上好", [
+            "新的一天，慢慢来，不着急。",
+            "清晨的风不错，先喝口温水。",
+            "今天也要照顾好自己呀。",
+            "太阳出来了，心情也跟着亮了。",
+            "把第一件事做顺，今天就赢了一半。"
+        ])
+        case 11..<14: return ("中午好", [
+            "忙了一上午，记得好好吃饭。",
+            "中午眯一会儿，下午更有精神。",
+            "饭要好好吃，事要慢慢做。",
+            "留十分钟给自己，晒晒太阳。",
+            "别对付午饭，你值得好好一餐。"
+        ])
+        case 14..<18: return ("下午好", [
+            "泡杯茶，让节奏慢下来。",
+            "下午容易犯困，起来走两步。",
+            "顺手理理桌面，思路也会清爽。",
+            "再撑一会儿，傍晚就不远了。",
+            "累了就歇口气，不着急。"
+        ])
+        case 18..<23: return ("晚上好", [
+            "今天辛苦了，做点喜欢的事吧。",
+            "夜色不错，适合放松一下。",
+            "没做完的事先放放，明天更有劲。",
+            "吃点好的，犒劳一下今天。",
+            "今晚早点收工，给自己留点空闲。"
+        ])
+        default: return ("夜深了", [
+            "放下一天的疲惫，早点休息。",
+            "夜深了，手机可以放下了。",
+            "好觉比什么都重要，去睡吧。",
+            "明天还有力气，今晚先睡好。",
+            "被子盖好，晚安。"
+        ])
         }
     }
 
-    private var greeting: String { dayPhase.title }
-    private var warmLine: String { dayPhase.warm }
+    /// 问候语主行：天气取得到就并进来（「晚上好，当前所在海淀天气 0°」），
+    /// 取不到就退回纯问候，不让页头空着等天气。
+    private var greeting: String {
+        let base = dayPhase.title
+        if let w = store.weatherNow {
+            return "\(base)，当前所在\(w.place)天气 \(w.tempText)"
+        }
+        return base
+    }
+
+    /// 贴心话：进中枢页时从池子里随机挑一句；时段切换（早→午→晚→深夜）后再换一句。
+    @State private var warmLine = ""
+    @State private var warmPhaseKey = ""
+    private func ensureWarmLine() {
+        let key = dayPhase.title
+        if key != warmPhaseKey || warmLine.isEmpty {
+            warmPhaseKey = key
+            warmLine = dayPhase.warms.randomElement() ?? ""
+        }
+    }
 
     // MARK: 小组件网格（一行四格，卡片可竖向占两行）
 
@@ -232,24 +284,26 @@ struct HubView: View {
             let fullPos = HubGrid.pack(layoutStore.items)
 
             ZStack(alignment: .topLeading) {
-                ForEach(layoutStore.items) { item in
-                    if let p = slot(for: item, flowPos: flowPos, fullPos: fullPos) {
-                        cardView(item,
-                                 pos: p,
-                                 unit: unit,
-                                 rowStep: rowStep,
-                                 invisible: drag?.kind == item.kind)
+                // 动画层：网格本体。重排/换尺寸的弹簧都只作用于这一层。
+                ZStack(alignment: .topLeading) {
+                    ForEach(layoutStore.items) { item in
+                        if let p = slot(for: item, flowPos: flowPos, fullPos: fullPos) {
+                            cardView(item,
+                                     pos: p,
+                                     unit: unit,
+                                     rowStep: rowStep,
+                                     invisible: drag?.kind == item.kind)
+                        }
                     }
                 }
-                // 拖动中的浮层：直接跟指针（不做动画，保证逐帧连续可见），
-                // 松手后由 settle 动画送回自己的槽位。
+                .animation(Motion.layout,
+                           value: posKey(flowPos, items: layoutStore.items.filter { $0.kind != floating }))
+                // 浮层放在动画层**外面**：位移每帧直赋逐帧跟手；
+                // 重排动画帧也不会把它往槽位方向「拽」（v6.30 抖动修复点）。
                 if let d = drag, let item = layoutStore.items.first(where: { $0.kind == d.kind }) {
                     floatingCard(item, d: d, unit: unit, rowStep: rowStep)
                 }
             }
-            // 位置/尺寸变化的动画都吃这一条；拖动时浮层偏移不在此列（直接赋值）。
-            .animation(Motion.layout, value: posKey(flowPos, items: layoutStore.items.filter { $0.kind != floating }))
-            .animation(Motion.layout, value: layoutStore.items)
         }
         .frame(height: gridHeight)
     }
@@ -289,25 +343,34 @@ struct HubView: View {
         let height = item.size.height(rowH: cellH, gap: layout.gap)
         let x = CGFloat(pos.col) * (unit + layout.gap)
         let y = CGFloat(pos.row) * rowStep
-        return HubWidgetShell(item: item,
-                              subtitle: subtitle(for: item.kind),
-                              editing: editing,
-                              onOpen: { open(item.kind) },
-                              onCycleSize: { withAnimation(Motion.layout) { layoutStore.cycleSize(item.kind) } },
-                              onRemove: { withAnimation(Motion.layout) { layoutStore.remove(item.kind) } }) {
+        let shell = HubWidgetShell(item: item,
+                                   subtitle: subtitle(for: item.kind),
+                                   editing: editing,
+                                   onOpen: { open(item.kind) },
+                                   onCycleSize: { withAnimation(Motion.layout) { layoutStore.cycleSize(item.kind) } },
+                                   onRemove: { withAnimation(Motion.layout) { layoutStore.remove(item.kind) } }) {
             HubWidgetBody(item: item, onGo: onGo)
         }
-        .overlay(alignment: .bottomTrailing) {
-            HubResizeHandle(item: item, unit: unit, rowStep: rowStep) { size in
-                withAnimation(Motion.layout) { layoutStore.setSize(item.kind, size) }
+        return Group {
+            if editing {
+                // 拖动（换位 + 拖角调尺寸）只在编辑态开放：
+                // 平时卡片就是内容，误拖会打断点开 / 滚动，也不怕布局被无意打乱。
+                shell
+                    .overlay(alignment: .bottomTrailing) {
+                        HubResizeHandle(item: item, unit: unit, rowStep: rowStep) { size in
+                            withAnimation(Motion.layout) { layoutStore.setSize(item.kind, size) }
+                        }
+                        .padding(7)
+                    }
+                    .gesture(cardDrag(item: item, width: width, height: height, unit: unit, rowStep: rowStep))
+            } else {
+                shell
             }
-            .padding(7)
         }
         .frame(width: width, height: height)
         .offset(x: x, y: y)
         // 拖动中本体隐形但留着接手势（浮层在它上面动）；松手落定后原样显形。
         .opacity(invisible ? 0 : 1)
-        .gesture(cardDrag(item: item, width: width, height: height, unit: unit, rowStep: rowStep))
     }
 
     /// 拖动中的浮层副本：位置 = 拿起时的槽位 + 指针位移，逐帧跟随。
@@ -329,13 +392,17 @@ struct HubView: View {
         .allowsHitTesting(false)
     }
 
-    // MARK: 实时拖动换位
+    // MARK: 实时拖动换位（仅编辑态）
 
-    /// 动画触发条件（写在注释里备查）：
+    /// 动画触发条件（备查）：
     /// 1. 指针位移每帧直接赋给浮层 → 浮层连续跟随，不经过动画；
-    /// 2. 浮层中心跨过另一格的阈值 → 目标插入位变化 → withAnimation(Motion.layout)
+    /// 2. 悬停格换算出的**目标顺序**与当前顺序不同 → withAnimation(Motion.layout)
     ///    实时重排其余卡片（弹簧 0.34s），它们连续滑开让位；
     /// 3. 松手 → 浮层用同一条弹簧回到自己（已重排后）的槽位，落定后浮层移除。
+    ///
+    /// 防抖（v6.30）：目标顺序一律以**拿起那一刻的快照**为基准计算（desiredOrder），
+    /// 同一指针位置永远得到同一顺序 —— 重排之后顺序变了也不会把目标算到另一个值，
+    /// 从根上消灭「卡片在两个位置之间来回抽搐」。
     private func cardDrag(item: HubWidgetItem, width: CGFloat, height: CGFloat,
                           unit: CGFloat, rowStep: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 6)
@@ -344,26 +411,25 @@ struct HubView: View {
                     // 边界处理：右下角是「拖角调尺寸」手柄的地盘，
                     // 从那里开始的拖动不做换位，避免一边变大一边跑。
                     if v.startLocation.x > width - 26, v.startLocation.y > height - 26 { return }
-                    // 记下拿起那一刻的槽位与坐标（浮层的原点）。
+                    // 记下拿起那一刻的槽位、坐标与卡片顺序（重排目标的基准）。
                     let flowPos = HubGrid.pack(layoutStore.items)
                     guard let p = flowPos[item.kind.rawValue] else { return }
                     drag = HubDragState(
                         kind: item.kind,
                         originCol: p.col, originRow: p.row,
                         originX: CGFloat(p.col) * (unit + layout.gap),
-                        originY: CGFloat(p.row) * rowStep)
+                        originY: CGFloat(p.row) * rowStep,
+                        orderSnapshot: layoutStore.items.map(\.kind))
                 }
                 guard drag?.kind == item.kind, drag?.settling != true else { return }
                 // 浮层逐帧跟指针：不包动画，直接赋值 —— 移动过程连续可见。
                 drag?.tx = v.translation.width
                 drag?.ty = v.translation.height
-                // 目标槽位变化 → 实时重排（其余卡片弹簧滑开）。
-                let target = targetIndex(for: item,
-                                         translation: v.translation,
-                                         unit: unit, rowStep: rowStep)
-                if let cur = layoutStore.items.firstIndex(where: { $0.kind == item.kind }),
-                   let dst = target, cur != dst {
-                    withAnimation(Motion.layout) { layoutStore.move(from: cur, to: dst) }
+                guard let desired = desiredOrder(for: item,
+                                                 translation: v.translation,
+                                                 unit: unit, rowStep: rowStep) else { return }
+                if layoutStore.items.map(\.kind) != desired {
+                    withAnimation(Motion.layout) { layoutStore.reorder(desired) }
                 }
             }
             .onEnded { _ in
@@ -388,21 +454,24 @@ struct HubView: View {
         }
     }
 
-    /// 目标插入位（在「其余卡片」的序列里数出来的下标）：
-    /// 把浮层当前悬停的格子换算成阅读顺序序号，数一数有几张卡排在它前面。
-    private func targetIndex(for item: HubWidgetItem,
-                             translation: CGSize,
-                             unit: CGFloat, rowStep: CGFloat) -> Int? {
+    /// 目标顺序：以拿起那一刻的快照为基准，把被拖卡插到悬停格对应的位置。
+    /// 其余卡片的位置也按快照（不含被拖卡）装箱 —— 与当前顺序无关，天然幂等。
+    private func desiredOrder(for item: HubWidgetItem,
+                              translation: CGSize,
+                              unit: CGFloat, rowStep: CGFloat) -> [HubWidgetKind]? {
         guard let d = drag else { return nil }
-        let others = layoutStore.items.filter { $0.kind != item.kind }
+        let others = d.orderSnapshot.filter { $0 != item.kind }
         guard !others.isEmpty else { return nil }
+        let byKind = Dictionary(uniqueKeysWithValues: layoutStore.items.map { ($0.kind, $0) })
+        let othersItems = others.compactMap { byKind[$0] }
+        let pos = HubGrid.pack(othersItems)
         let cellX = unit + layout.gap
-        let tCol = max(0, min(HubGridPos.columns - item.size.w,
+        let tCol = max(0, min(CoreGrid.columns - item.size.w,
                               d.originCol + Int((translation.width / cellX).rounded())))
         let tRow = max(0, d.originRow + Int((translation.height / rowStep).rounded()))
-        let order = tRow * HubGridPos.columns + tCol
-        let pos = HubGrid.pack(others)
-        return others.filter { (pos[$0.kind.rawValue]?.order ?? .max) < order }.count
+        let order = tRow * CoreGrid.columns + tCol
+        let index = others.filter { (pos[$0.rawValue]?.order ?? .max) < order }.count
+        return Array(others[0..<index]) + [item.kind] + Array(others[index...])
     }
 
     private func subtitle(for kind: HubWidgetKind) -> String {
@@ -412,7 +481,6 @@ struct HubView: View {
         case .device: return store.otherPeers.isEmpty ? "只看到本机" : "\(store.otherPeers.count) 台在线"
         case .system: return "\(monitor.cores) 核"
         case .memo: return MemoStore.shared.memos.isEmpty ? "" : "\(MemoStore.shared.memos.count) 张"
-        case .weather: return ""
         case .monitor: return "近 90 秒"
         case .ai: return store.aiProfiles.isEmpty ? "" : "\(store.aiProfiles.count) 个"
         default: return ""
@@ -429,7 +497,6 @@ struct HubView: View {
         case .system, .monitor: onGo(.monitor)
         case .watch: onGo(.watch)
         case .transfer: onGo(.transfer)
-        case .weather: store.requestedTab = .settings
         case .quick:
             break   // 本身就是内容，不跳转
         }

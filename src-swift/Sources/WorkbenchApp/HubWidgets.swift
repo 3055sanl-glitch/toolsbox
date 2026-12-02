@@ -1,3 +1,4 @@
+import CoreKit
 import SwiftUI
 import AppKit
 
@@ -17,10 +18,10 @@ struct HubWidgetSize: Codable, Hashable, Identifiable {
     var h: Int
 
     init(w: Int, h: Int) {
-        let cw = max(1, min(4, w))
-        let ch = max(1, min(2, h))
-        self.w = cw
-        self.h = cw * ch > 4 ? max(1, 4 / cw) : ch
+        // 钳制规则唯一权威在 CoreKit.clampSize（纯逻辑层，跨端共用同一份）。
+        let c = CoreGrid.clampSize(w: w, h: h)
+        self.w = c.w
+        self.h = c.h
     }
 
     /// 所有可取的尺寸：单行四档 + 竖向两行两档。
@@ -83,7 +84,6 @@ struct HubWidgetSize: Codable, Hashable, Identifiable {
 /// 可添加的小组件种类。新增一个功能只要在这里加一个 case。
 enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
     case todo, feeds, memo, device, system
-    case weather
     case quick, monitor, watch, transfer, ai
 
     var id: String { rawValue }
@@ -95,7 +95,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .memo: return "便签"
         case .device: return "局域网"
         case .system: return "本机"
-        case .weather: return "天气"
         case .quick: return "快捷入口"
         case .monitor: return "实时曲线"
         case .watch: return "一起看"
@@ -111,7 +110,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .memo: return "随手记的便签，按最近修改排"
         case .device: return "同 Wi-Fi 下的其他设备"
         case .system: return "CPU / 内存 / 磁盘占用"
-        case .weather: return "当前城市与温度"
         case .quick: return "新建待办、写便签、传文件、一起看"
         case .monitor: return "近 90 秒曲线 + 每核占用"
         case .watch: return "局域网同看视频的房间状态"
@@ -127,7 +125,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .memo: return .memo
         case .device: return .wifi
         case .system: return .cpu
-        case .weather: return .weather
         case .quick: return .grid
         case .monitor: return .sparkles
         case .watch: return .play
@@ -143,7 +140,6 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
         case .memo: return Palette.online
         case .device: return Palette.online
         case .system: return Palette.info
-        case .weather: return Palette.warn
         case .quick: return Palette.accent
         case .monitor: return Palette.info
         case .watch: return Palette.accent
@@ -155,7 +151,7 @@ enum HubWidgetKind: String, Codable, CaseIterable, Identifiable {
     /// 新建时的默认尺寸。
     var defaultSize: HubWidgetSize {
         switch self {
-        case .weather, .watch, .transfer: return .init(w: 2, h: 1)
+        case .watch, .transfer: return .init(w: 2, h: 1)
         case .monitor: return .init(w: 4, h: 1)
         default: return .init(w: 3, h: 1)
         }
@@ -229,13 +225,12 @@ final class HubLayoutStore: ObservableObject {
     /// （黄历不再占卡：挪到页头问候语的最右边。）
     static var defaultLayout: [HubWidgetItem] {
         [
-            HubWidgetItem(.weather, .init(w: 2, h: 1)),
-            HubWidgetItem(.todo, .init(w: 3, h: 1)),
-            HubWidgetItem(.feeds, .init(w: 3, h: 1)),
-            HubWidgetItem(.memo, .init(w: 3, h: 1)),
-            HubWidgetItem(.device, .init(w: 2, h: 1)),
+            HubWidgetItem(.todo, .init(w: 2, h: 1)),
+            HubWidgetItem(.feeds, .init(w: 2, h: 1)),
+            HubWidgetItem(.memo, .init(w: 2, h: 1)),
             HubWidgetItem(.system, .init(w: 2, h: 1)),
-            HubWidgetItem(.quick, .init(w: 3, h: 1))
+            HubWidgetItem(.device, .init(w: 2, h: 1)),
+            HubWidgetItem(.quick, .init(w: 2, h: 1))
         ]
     }
 
@@ -296,6 +291,17 @@ final class HubLayoutStore: ObservableObject {
         move(from: from, to: to)
     }
 
+    /// 按给定顺序整体重排。幂等：顺序相同就不动（实时拖动防抖的关键 ——
+    /// 同一个指针位置反复算出同一目标序，不会让 items 在两个顺序间来回跳）。
+    func reorder(_ kinds: [HubWidgetKind]) {
+        guard kinds.count == items.count, Set(kinds) == Set(items.map(\.kind)) else { return }
+        let byKind = Dictionary(uniqueKeysWithValues: items.map { ($0.kind, $0) })
+        let next = kinds.compactMap { byKind[$0] }
+        guard next.count == items.count, next.map(\.kind) != items.map(\.kind) else { return }
+        items = next
+        save()
+    }
+
     func reset() {
         items = Self.defaultLayout
         customized = false
@@ -314,73 +320,42 @@ final class HubLayoutStore: ObservableObject {
 
 // MARK: - 网格排版
 
-/// 网格里的一格坐标（卡片左上角）。一行固定四格。
-struct HubGridPos: Equatable {
-    let col: Int
-    let row: Int
-    static let columns = 4
-    /// 阅读顺序的序号：先上后下、先左后右。拖动换位时用它判断「该插到谁前面」。
-    var order: Int { row * Self.columns + col }
-}
+/// 网格里的一格坐标（卡片左上角）。排版内核在 CoreKit（纯逻辑层，跨端共用），
+/// 这里的 typealias 只是壳层侧的别名。
+typealias HubGridPos = CoreGrid.Pos
 
 /// 一次拖动会话：拿起那一刻的槽位与坐标 + 实时位移 + 是否处于落定动画中。
+///
+/// `orderSnapshot` 是拿起那一刻的卡片顺序 —— 重排目标全部以它为基准计算。
+/// 有了这个基准，同一个指针位置永远算出同一个目标序（幂等），
+/// 不会因为「重排完顺序变了、同样的位移又算出另一个目标」而来回抖动。
 struct HubDragState: Equatable {
     let kind: HubWidgetKind
     var originCol: Int
     var originRow: Int
     var originX: CGFloat
     var originY: CGFloat
+    var orderSnapshot: [HubWidgetKind] = []
     var tx: CGFloat = 0
     var ty: CGFloat = 0
     /// true = 已松手，正在飞回槽位（期间不再吃位移输入）。
     var settling = false
 }
 
-/// 货架式装箱：把卡片序列摆到四列网格上，竖向两行的卡会同时占住下一行的同几列。
+/// 货架式装箱的壳层包装：把带 UI 属性的卡片映射成纯数据 tile，排版交给 CoreKit 内核。
 enum HubGrid {
-    /// 按数组顺序给每张卡找第一个放得下的位置（左上角）。
-    /// 返回 kind 原始值 → 坐标。空间向下无限长，永远不会失败。
+    /// 按数组顺序给每张卡找第一个放得下的位置（左上角）。返回 kind 原始值 → 坐标。
     static func pack(_ items: [HubWidgetItem]) -> [String: HubGridPos] {
-        var used = Set<Int>()
-        var out: [String: HubGridPos] = [:]
-        for item in items {
-            let (w, h) = (item.size.w, item.size.h)
-            var row = 0
-            loop: while true {
-                if w <= HubGridPos.columns {
-                    for col in 0...(HubGridPos.columns - w) {
-                        var free = true
-                        check: for dr in 0..<h {
-                            for dc in 0..<w
-                            where used.contains((row + dr) * HubGridPos.columns + col + dc) {
-                                free = false
-                                break check
-                            }
-                        }
-                        if free {
-                            for dr in 0..<h {
-                                for dc in 0..<w { used.insert((row + dr) * HubGridPos.columns + col + dc) }
-                            }
-                            out[item.kind.rawValue] = HubGridPos(col: col, row: row)
-                            break loop
-                        }
-                    }
-                }
-                row += 1
-            }
-        }
-        return out
+        CoreGrid.pack(items.map {
+            CoreGrid.Tile(id: $0.kind.rawValue, w: $0.size.w, h: $0.size.h)
+        })
     }
 
     /// 占用的总行数（算容器高度用）。
     static func rows(of positions: [String: HubGridPos], items: [HubWidgetItem]) -> Int {
-        var bottom = 0
-        for item in items {
-            if let p = positions[item.kind.rawValue] {
-                bottom = max(bottom, p.row + item.size.h)
-            }
-        }
-        return max(bottom, 1)
+        CoreGrid.rows(of: positions, tiles: items.map {
+            CoreGrid.Tile(id: $0.kind.rawValue, w: $0.size.w, h: $0.size.h)
+        })
     }
 }
 
@@ -610,7 +585,6 @@ struct HubWidgetBody: View {
             case .memo: memoBody
             case .device: deviceBody
             case .system: systemBody
-            case .weather: weatherBody
             case .quick: quickBody
             case .monitor: monitorBody
             case .watch: watchBody
@@ -790,42 +764,6 @@ struct HubWidgetBody: View {
             .font(.system(size: 10.5, design: .rounded))
             .foregroundStyle(.tertiary)
             .monospacedDigit()
-        }
-    }
-
-    // MARK: 天气
-
-    private var weatherBody: some View {
-        Group {
-            if let w = store.weatherNow {
-                HStack(alignment: .center, spacing: Space.s) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(w.tempText)
-                            .font(.system(size: square ? 38 : 30, weight: .light, design: .rounded))
-                            .monospacedDigit()
-                        Text(w.place)
-                            .font(Type.callout)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        let bits = [w.humidity.map { "湿度 \($0)%" },
-                                    w.wind.map { String(format: "风速 %.0f km/h", $0) }].compactMap { $0 }
-                        if !bits.isEmpty {
-                            Text(bits.joined(separator: " · "))
-                                .font(Type.caption)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: Space.s)
-                    // 右侧留白太多：用一枚大号天气图标把空间「撑住」。
-                    Icon.weather.body(size: square ? 34 : 26)
-                        .foregroundStyle(Palette.warn.opacity(0.55))
-                        .frame(width: square ? 38 : 30)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            } else {
-                HubEmpty(title: "天气还没取到", detail: "稍等几秒，或去设置里检查地区。")
-            }
         }
     }
 
