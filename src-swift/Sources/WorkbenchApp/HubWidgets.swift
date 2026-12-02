@@ -342,6 +342,16 @@ struct HubDragState: Equatable {
     var settling = false
 }
 
+/// 一次「拖角调尺寸」会话：按下那一刻的卡宽/卡高 + 实时位移。
+/// 拖动中卡片 frame 逐帧直赋跟随指针（不经过动画），松手才吸附到最近格档。
+struct HubResizeState: Equatable {
+    let kind: HubWidgetKind
+    let baseW: CGFloat
+    let baseH: CGFloat
+    var tx: CGFloat = 0
+    var ty: CGFloat = 0
+}
+
 /// 货架式装箱的壳层包装：把带 UI 属性的卡片映射成纯数据 tile，排版交给 CoreKit 内核。
 enum HubGrid {
     /// 按数组顺序给每张卡找第一个放得下的位置（左上角）。返回 kind 原始值 → 坐标。
@@ -576,6 +586,9 @@ struct HubWidgetBody: View {
     private var tall: Bool { item.size.h >= 2 }
     /// 窄卡（≤2 格宽）：内容要收着排。
     private var square: Bool { item.size.w <= 2 }
+    /// 列表类卡片的可见行数：小卡 3 行，三格以上 4 行，竖两行 6 行。
+    /// 「拉大就多看几条」——宽度或高度变大都有感知。
+    private var visibleRows: Int { item.size.h >= 2 ? 6 : (item.size.w >= 3 ? 4 : 3) }
 
     var body: some View {
         Group {
@@ -609,7 +622,7 @@ struct HubWidgetBody: View {
                          action: ("去新建", { onGo(.todo) }))
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(list.prefix(tall ? 6 : 3))) { todo in
+                    ForEach(Array(list.prefix(visibleRows))) { todo in
                         HubRow(action: nil) {
                             Icon.circle.body(size: 11).foregroundStyle(.tertiary)
                             Text(todo.title).font(Type.callout).lineLimit(1)
@@ -622,8 +635,8 @@ struct HubWidgetBody: View {
                         }
                     }
                     Spacer(minLength: 0)
-                    if list.count > (tall ? 6 : 3) {
-                        Text("还有 \(list.count - (tall ? 6 : 3)) 项")
+                    if list.count > visibleRows {
+                        Text("还有 \(list.count - visibleRows) 项")
                             .font(Type.caption)
                             .foregroundStyle(.tertiary)
                             .padding(.leading, Space.m)
@@ -651,7 +664,7 @@ struct HubWidgetBody: View {
                          action: ("去添加", { onGo(.feeds) }))
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(feeds.items.prefix(tall ? 6 : 3))) { entry in
+                    ForEach(Array(feeds.items.prefix(visibleRows))) { entry in
                         HubRow(action: { store.feedReader = entry }) {
                             entry.platform.brandIcon(14)
                             Text(entry.title).font(Type.callout).lineLimit(1)
@@ -679,7 +692,7 @@ struct HubWidgetBody: View {
                     .frame(maxHeight: .infinity, alignment: .center)
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(list.prefix(tall ? 6 : 3))) { memo in
+                    ForEach(Array(list.prefix(visibleRows))) { memo in
                         HubRow(action: { onGo(.memo) }) {
                             RoundedRectangle(cornerRadius: 2, style: .continuous)
                                 .fill(memo.tint)
@@ -718,7 +731,7 @@ struct HubWidgetBody: View {
                          detail: square ? nil : "几秒内自动出现，不用输 IP。")
                     .padding(.top, Space.s)
             } else {
-                ForEach(store.otherPeers.prefix(square ? 2 : (tall ? 5 : 3))) { peer in
+                ForEach(store.otherPeers.prefix(square ? 2 : (tall ? 5 : visibleRows))) { peer in
                     HubRow(action: { onGo(.collaborate) }) {
                         Circle().fill(Palette.online.opacity(0.65)).frame(width: 6, height: 6)
                         Text(peer.name).font(Type.callout).lineLimit(1)
@@ -735,36 +748,92 @@ struct HubWidgetBody: View {
 
     // MARK: 本机资源
 
+    /// 三条占用条：CPU / RAM / GPU，与其他卡片同一套行式排版。
+    /// 小卡就只有这三条；拉大（三格宽或竖两行）才追加明细区。
     private var systemBody: some View {
-        // 三条占用条**始终完整显示**（CPU / 内存 / 磁盘）：
-        // 之前小卡会藏掉磁盘行，看起来像「内容被截断」；实际三行都放得下。
-        VStack(alignment: .leading, spacing: 7) {
-            MeterBar(label: "CPU", value: monitor.cpu,
-                     text: "\(Int((min(max(monitor.cpu, 0), 1)) * 100))%",
-                     tint: Palette.accent, height: 4)
-            MeterBar(label: "内存",
-                     value: monitor.memoryTotal == 0 ? 0 : Double(monitor.memoryUsed) / Double(monitor.memoryTotal),
-                     text: monitor.memoryText, tint: Palette.violet, height: 4)
-            MeterBar(label: "磁盘",
-                     value: monitor.diskTotal == 0 ? 0 : Double(monitor.diskUsed) / Double(monitor.diskTotal),
-                     text: monitor.diskText, tint: Palette.mint, height: 4)
-            Spacer(minLength: 0)
-            HStack(spacing: 5) {
-                Text("\(monitor.cores) 核")
-                if let t = monitor.cpuTemp {
-                    Text("·").foregroundStyle(Color.primary.opacity(0.18))
-                    Text("\(Int(t))°C")
-                }
-                if tall, let la = monitor.loadAverage {
-                    Text("·").foregroundStyle(Color.primary.opacity(0.18))
-                    Text(String(format: "负载 %.2f", la.one))
-                }
-                Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 8) {
+            systemMeter("CPU", monitor.cpu,
+                        "\(Int((min(max(monitor.cpu, 0), 1)) * 100))%", Palette.accent)
+            systemMeter("RAM",
+                        monitor.memoryTotal == 0 ? 0 : Double(monitor.memoryUsed) / Double(monitor.memoryTotal),
+                        monitor.memoryText, Palette.violet)
+            systemMeter("GPU",
+                        (monitor.gpu ?? 0) / 100,
+                        monitor.gpu.map { "\(Int($0))%" } ?? "—", Palette.mint)
+            if systemDetailed {
+                systemDetailRows
             }
-            .font(.system(size: 10.5, design: .rounded))
-            .foregroundStyle(.tertiary)
-            .monospacedDigit()
+            Spacer(minLength: 0)
+            if systemDetailed {
+                systemFooter
+            }
         }
+    }
+
+    /// 拉大判定：竖两行，或宽度 ≥ 三格。
+    private var systemDetailed: Bool { item.size.h >= 2 || item.size.w >= 3 }
+
+    /// 单条占用：左标签 + 进度条 + 右侧数值，风格对齐订阅/待办的行式卡片。
+    private func systemMeter(_ label: String, _ value: Double, _ text: String, _ tint: Color) -> some View {
+        MeterBar(label: label, value: min(max(value, 0), 1), text: text, tint: tint, height: 4)
+    }
+
+    /// 拉大后才出现的明细：温度、负载、磁盘、网络各占一行。
+    private var systemDetailRows: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            detailRow("温度",
+                      monitor.cpuTemp.map { "CPU \(Int($0))°" } ?? "CPU —",
+                      monitor.gpuTemp.map { "GPU \(Int($0))°" })
+            if let la = monitor.loadAverage {
+                detailRow("负载", String(format: "%.2f", la.one),
+                          String(format: "5分钟 %.2f", la.five))
+            }
+            detailRow("磁盘", monitor.diskText, nil)
+            detailRow("网络", "↓ \(monitor.netInText)", "↑ \(monitor.netOutText)")
+        }
+        .padding(.top, 2)
+    }
+
+    private func detailRow(_ label: String, _ main: String, _ tail: String?) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .foregroundStyle(.tertiary)
+                .frame(width: 30, alignment: .leading)
+            Text(main)
+                .font(.system(size: 11, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if let tail {
+                Text(tail)
+                    .font(.system(size: 11, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var systemFooter: some View {
+        HStack(spacing: 5) {
+            Text("\(monitor.cores) 核")
+            if monitor.gpuDetail?.usedMemory != nil {
+                Text("·").foregroundStyle(Color.primary.opacity(0.18))
+                Text("GPU \(Self.bytes(monitor.gpuDetail?.usedMemory))")
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 10.5, design: .rounded))
+        .foregroundStyle(.tertiary)
+        .monospacedDigit()
+    }
+
+    private static func bytes(_ value: UInt64?) -> String {
+        guard let v = value else { return "—" }
+        let mb = Double(v) / 1_048_576
+        return mb >= 1024 ? String(format: "%.1fGB", mb / 1024) : "\(Int(mb))MB"
     }
 
     // MARK: 快捷入口
@@ -925,20 +994,23 @@ struct HubWidgetBody: View {
 
 // MARK: - 右下角调整大小手柄
 
-/// 卡片右下角的「拖角调尺寸」手柄：横向拖改跨度（一格~整行），纵向拖改行数（一行~两行），
-/// 总格数封顶 4（即 2×2 方形）。拖动过程中每跨过一格单位就**实时生效**，
-/// 卡片跟着动画长大 / 缩小；基准取按下那一刻的尺寸，避免卡片变化把参照物改掉。
+/// 卡片右下角的「拖角调尺寸」手柄。
+///
+/// v6.31 起改为**连续跟手**：拖动中只回传指针位移（卡片宽度/高度逐帧直赋、不经过动画），
+/// 松手才吸附到最近的格档并弹簧落定 —— 不再有「跨过一格猛跳一档」的抽搐。
+/// 手柄自己只管手势与档位气泡，尺寸的实际生效在 HubView（它持有连续 frame 状态）。
 struct HubResizeHandle: View {
-    let item: HubWidgetItem
-    /// 一格的宽度（含一份 gap），横向换档的判定单位。
-    let unit: CGFloat
-    /// 一行的高度（含一份 gap），纵向换档的判定单位。
-    let rowStep: CGFloat
-    var onChange: (HubWidgetSize) -> Void
+    /// 按下手柄：壳层记录连续调尺寸会话的起点。
+    var onStart: () -> Void
+    /// 拖动中：每帧回传指针位移。
+    var onChanged: (CGSize) -> Void
+    /// 松手：回传最终位移，壳层吸附到最近格档。
+    var onCommit: (CGSize) -> Void
+    /// 气泡文案：按当前位移算出的目标档位名（如「方形」「整行」）。
+    var previewLabel: (CGSize) -> String
 
     @State private var dragging = false
-    @State private var base = HubWidgetSize(w: 2, h: 1)
-    @State private var preview: HubWidgetSize?
+    @State private var last = CGSize.zero
 
     var body: some View {
         ZStack {
@@ -963,36 +1035,28 @@ struct HubResizeHandle: View {
                 .onChanged { v in
                     if !dragging {
                         dragging = true
-                        base = item.size
-                        preview = item.size
+                        onStart()
                     }
-                    let dw = Int((v.translation.width / max(unit, 44)).rounded())
-                    let dh = Int((v.translation.height / max(rowStep, 60)).rounded())
-                    // 两轴一起算，构造器统一钳制：横向 1~4、纵向 1~2、总格数 ≤4（超出先砍纵向）。
-                    let next = HubWidgetSize(w: base.w + dw, h: base.h + dh)
-                    // 触发条件：跨过一格单位的阈值 → 立即生效，卡片跟着动画变宽变高。
-                    if next != item.size {
-                        preview = next
-                        onChange(next)
-                    }
+                    last = v.translation
+                    onChanged(v.translation)
                 }
-                .onEnded { _ in
+                .onEnded { v in
+                    onCommit(v.translation)
                     dragging = false
-                    preview = nil
+                    last = .zero
                 }
         )
         .overlay(alignment: .trailing) {
-            if dragging, let preview {
-                Text(preview.label)
+            if dragging {
+                Text(previewLabel(last))
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
-                    .background(Capsule().fill(item.kind.tint.opacity(0.9)))
+                    .background(Capsule().fill(Palette.accent.opacity(0.9)))
                     .fixedSize()
                     .offset(x: 26, y: -18)
                     .transition(.opacity)
-                    .animation(Motion.soft, value: dragging)
             }
         }
         .animation(Motion.soft, value: dragging)

@@ -14,7 +14,7 @@ for arg in "$@"; do
 done
 
 APP_NAME="个人工作台"
-VERSION="0.6.30"
+VERSION="0.6.31"
 APP="$ROOT/dist/$APP_NAME.app"
 CONTENTS="$APP/Contents"
 MACOS="$CONTENTS/MacOS"

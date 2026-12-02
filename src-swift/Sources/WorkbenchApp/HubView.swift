@@ -32,6 +32,8 @@ struct HubView: View {
     @State private var picking = false
     /// 正在拖着跑的卡片（nil = 没在拖）。拖动全程卡片跟着指针连续移动。
     @State private var drag: HubDragState?
+    /// 拖角调尺寸的会话：拖动中卡片 frame 逐帧跟指针，松手吸附到最近格档。
+    @State private var resize: HubResizeState?
 
     private var open: [TodoItem] { todos.filter { $0.deletedAt == nil && !$0.done } }
     private var overdue: [TodoItem] {
@@ -76,21 +78,21 @@ struct HubView: View {
     private var header: some View {
         HStack(alignment: .top, spacing: Space.xl) {
             VStack(alignment: .leading, spacing: Space.m) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text(greeting).font(Type.display)
                     // 问候语下面先来一句按时间段变的贴心话，再接诗词。
-                    // 字号层次：贴心话(13.5) > 诗句(12) < 问候语大字。
+                    // 字号层次：贴心话(15) > 诗句(12.5 衬线) < 问候语大字。
                     Text(warmLine)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    // 诗词常驻在问候语下面（不再单独占一张卡）。
-                    // 用宋体（衬线）呈现诗句的「文气」，比黑体更像一行诗。
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    // 诗词用宋体（衬线）呈现「文气」，与贴心话拉开一档字号。
                     if showPoem, !store.poem.isEmpty {
                         Text(store.poem)
-                            .font(.system(size: 12, design: .serif))
+                            .font(.system(size: 12.5, design: .serif))
                             .italic()
-                            .foregroundStyle(.secondary.opacity(0.9))
+                            .foregroundStyle(.secondary.opacity(0.85))
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -151,25 +153,21 @@ struct HubView: View {
         .padding(.bottom, Space.xs)
     }
 
+    @ViewBuilder
     private var summaryPill: some View {
-        Group {
-            if open.isEmpty {
-                Text("今天没有必须处理的事")
-                    .font(Type.callout)
-                    .foregroundStyle(.secondary)
-            } else {
-                Button { onGo(.todo) } label: {
-                    HStack(spacing: Space.xs) {
-                        Text("\(open.count) 项待办在等你")
-                            .font(Type.callout)
-                            .foregroundStyle(.secondary)
-                        Icon.chevron.body(size: 9).foregroundStyle(.tertiary)
-                    }
-                    .contentShape(Rectangle())
+        // 没有待办时不再占一行字（空着比一句「没事」更干净）。
+        if !open.isEmpty {
+            Button { onGo(.todo) } label: {
+                HStack(spacing: Space.xs) {
+                    Text("\(open.count) 项待办在等你")
+                        .font(Type.callout)
+                        .foregroundStyle(.secondary)
+                    Icon.chevron.body(size: 9).foregroundStyle(.tertiary)
                 }
-                .buttonStyle(.plain)
-                .help("打开待办")
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help("打开待办")
         }
     }
 
@@ -339,8 +337,12 @@ struct HubView: View {
                           unit: CGFloat,
                           rowStep: CGFloat,
                           invisible: Bool) -> some View {
-        let width = CGFloat(item.size.w) * unit + CGFloat(item.size.w - 1) * layout.gap
-        let height = item.size.height(rowH: cellH, gap: layout.gap)
+        // 拖角调尺寸中：宽高逐帧直赋跟随指针（不经过动画），松手才吸附到格档。
+        let r = resize?.kind == item.kind ? resize : nil
+        let cellW = CGFloat(item.size.w) * unit + CGFloat(item.size.w - 1) * layout.gap
+        let cellHgt = item.size.height(rowH: cellH, gap: layout.gap)
+        let width = r.map { max(unit, $0.baseW + $0.tx) } ?? cellW
+        let height = r.map { max(cellH, $0.baseH + $0.ty) } ?? cellHgt
         let x = CGFloat(pos.col) * (unit + layout.gap)
         let y = CGFloat(pos.row) * rowStep
         let shell = HubWidgetShell(item: item,
@@ -357,12 +359,25 @@ struct HubView: View {
                 // 平时卡片就是内容，误拖会打断点开 / 滚动，也不怕布局被无意打乱。
                 shell
                     .overlay(alignment: .bottomTrailing) {
-                        HubResizeHandle(item: item, unit: unit, rowStep: rowStep) { size in
-                            withAnimation(Motion.layout) { layoutStore.setSize(item.kind, size) }
-                        }
+                        HubResizeHandle(
+                            onStart: {
+                                // 记下按下那一刻的格档宽高（连续调尺寸的基准）。
+                                resize = HubResizeState(kind: item.kind, baseW: cellW, baseH: cellHgt)
+                            },
+                            onChanged: { t in
+                                resize?.tx = t.width
+                                resize?.ty = t.height
+                            },
+                            onCommit: { t in
+                                commitResize(item, translation: t, unit: unit)
+                            },
+                            previewLabel: { t in
+                                targetSize(item, translation: t, unit: unit).label
+                            }
+                        )
                         .padding(7)
                     }
-                    .gesture(cardDrag(item: item, width: width, height: height, unit: unit, rowStep: rowStep))
+                    .gesture(cardDrag(item: item, width: cellW, height: cellHgt, unit: unit, rowStep: rowStep))
             } else {
                 shell
             }
@@ -371,6 +386,27 @@ struct HubView: View {
         .offset(x: x, y: y)
         // 拖动中本体隐形但留着接手势（浮层在它上面动）；松手落定后原样显形。
         .opacity(invisible ? 0 : 1)
+    }
+
+    /// 按当前位移算出的目标格档（用于气泡显示与松手吸附）。
+    private func targetSize(_ item: HubWidgetItem, translation: CGSize, unit: CGFloat) -> HubWidgetSize {
+        let baseW = resize?.baseW ?? 0
+        let baseH = resize?.baseH ?? 0
+        let cw = max(unit, baseW + translation.width)
+        let ch = max(cellH, baseH + translation.height)
+        let w = max(1, min(CoreGrid.columns, Int(((cw + layout.gap) / (unit + layout.gap)).rounded())))
+        let h = max(1, min(2, Int(((ch + layout.gap) / (cellH + layout.gap)).rounded())))
+        return HubWidgetSize(w: w, h: h)
+    }
+
+    /// 松手吸附：从连续 frame 落到最近的格档。格档没变就只收会话，不动布局。
+    private func commitResize(_ item: HubWidgetItem, translation: CGSize, unit: CGFloat) {
+        defer { resize = nil }
+        guard resize?.kind == item.kind else { return }
+        let size = targetSize(item, translation: translation, unit: unit)
+        guard size != item.size else { return }
+        // posKey 含尺寸 → 卡片以弹簧从连续宽度滑回格档宽度，收尾干净。
+        withAnimation(Motion.layout) { layoutStore.setSize(item.kind, size) }
     }
 
     /// 拖动中的浮层副本：位置 = 拿起时的槽位 + 指针位移，逐帧跟随。
@@ -407,6 +443,8 @@ struct HubView: View {
                           unit: CGFloat, rowStep: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 6)
             .onChanged { v in
+                // 拖角调尺寸进行中：换位手势让路（右下角是手柄的地盘）。
+                if resize != nil { return }
                 if drag == nil {
                     // 边界处理：右下角是「拖角调尺寸」手柄的地盘，
                     // 从那里开始的拖动不做换位，避免一边变大一边跑。
